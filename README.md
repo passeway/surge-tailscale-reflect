@@ -6,6 +6,8 @@
 
 本项目将回环反射迁移到 Tailnet 中一台常开的 Linux 服务器上：**Tailscale + 一台 Linux 反射主机**，让 Surge 始终保持唯一 VPN，发往 `10.7.0.1` 的流量经服务器折返至 iPhone 本身。任何依赖 `10.7.0.1` 回环的场景均可复用，不限于 SideStore。
 
+> 实机验证：**Surge iOS 6.100.0 + Ubuntu 24.04.5 LTS 反射主机**，**SideStore** 与 **iPadn / LiveContainer** 均已刷新成功（有效期续至 7 天），且刷新期间可同时通过 Surge 代理访问 `ani.sidestore.io`、`developerservices2.apple.com` 与 GitHub。
+>
 > 方案灵感与方法源自 [freejool/loon-tailscale-reflect](https://github.com/freejool/loon-tailscale-reflect) 及 NodeSeek 社区部署记录，针对 **Surge iOS 6.2.0+ 原生 Tailscale 策略** 重写了客户端配置、`.sgmodule` 模块与 `SKILL.md`，并对反射主机脚本做了 IPv4 校验、稳健 JSON 路由解析和 `status` 诊断加固。
 
 ## 原理
@@ -103,12 +105,40 @@ IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve
 - 通过 `tun-included-routes = %INSERT% 10.7.0.1/32` 合并插入路由而不覆盖你原有的 `tun-included-routes`；
 - 在 `[Rule]` 最前方插入 `IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve`。
 
-> **注意**：`ipv6-vif = off` 是全局关闭 Surge VIF 的 IPv6，若日常有 IPv6 场景出现异常，请先怀疑该项或临时停用模块。此外，即使 `tun-excluded-routes` 中包含 `10.0.0.0/8`，`tun-included-routes` 的 `/32` 路由更精确，会优先生效。
+> **注意**：`ipv6-vif = off` 是全局关闭 Surge VIF 的 IPv6，若日常有 IPv6 场景出现异常，请先怀疑该项或临时停用模块。此外，即使 `tun-excluded-routes` 中包含 `10.0.0.0/8`，`tun-included-routes` 的 `/32` 路由更精确，会优先生效；若使用 `.sgmodule` 模块，其中的策略名必须与主配置 `[Proxy]` 中已定义的策略名完全一致。
+
+#### 提速技巧：配置前置代理（`underlying-proxy`）与跨区优化
+
+刷新应用时需要把重新签名后的整个 `.ipa`（通常几十 MB）经 `10.7.0.1` 往返反射主机。如果反射主机位于海外（例如台湾/日本/欧美 VPS），国内晚高峰直连容易出现丢包或在 IPv4/IPv6 间高频切换，导致刷新耗时长达 1–2 分钟甚至连接超时。
+
+- **技巧 1：给 Tailscale 策略挂同区优质前置代理（推荐，无需迁移服务器）**
+  - 在 Surge App 中编辑该 Tailscale 策略，打开 **通过另一个代理连接（跳板代理）**，选择一个与反射主机**同地区、低延迟且支持 UDP** 的优质代理节点（例如台湾反射机搭配台湾节点 `🇹🇼 TPE`）；
+  - 或直接在主配置 `[Proxy]` 行追加 `underlying-proxy` 参数：
+
+```ini
+[Proxy]
+MyTailscale = tailscale, section-name = my-ts, underlying-proxy = 你的同区优质节点
+```
+
+  - 这样既能绕开晚高峰普通直连出海拥塞、避免 IPv4/IPv6 反复切换，也能顺带解决国内直连 Tailscale 控制面超时的问题。
+
+<p align="left">
+  <img src="assets/surge-underlying-proxy.jpg" alt="Surge 设置 Tailscale 前置代理（跳板代理）" width="260" />
+</p>
+
+- **技巧 2：优先就近部署 + 开启网卡 UDP GRO 转发加速**
+  - 若家里有常开的 NAS / 软路由，或手头有国内低延迟 VPS，将其作为反射主机延迟可压至数毫秒至数十毫秒。
+  - 在 Linux 反射主机上可开启 Tailscale 官方推荐的 UDP GRO 转发优化（以默认网卡为例）：
+
+```bash
+NETDEV=$(ip -o route get 1.1.1.1 | grep -oP 'dev \K\S+')
+sudo ethtool -K "$NETDEV" rx-udp-gro-forwarding on rx-gro-list off
+```
 
 ### 4. 验证
 
 1. 确认 LocalDevVPN / WireGuard 已关闭，**重启或重新加载一次 Surge** 使新配置与 Tailscale 路由生效。
-2. 触发一次回环连接（例如打开 SideStore 点击 **Refresh All**）。
+2. 确认 SideStore 设置（`Use Local VPN` 关闭、`Device IP = 10.7.0.1`、`Reachable: Yes`），在 **Health Check** 中确认 Core Requirements 三项全绿（DDI 未挂载不影响常规刷新），然后点击 **Refresh All**。
 3. 在反射主机查看计数：
 
 ```bash
@@ -123,19 +153,54 @@ sudo nft list table ip surge_reflect
 
 `prerouting` 与 `postrouting` 链仅统计每条连接的第一个数据包（后续包由 conntrack 自动处理），因此刷新成功后看到类似 `packets 2 bytes 104` 即属完全正常。
 
+#### 实机配置与验证效果
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="assets/sidestore-connection-config.jpg" alt="SideStore Connection Config 设置" width="220" /><br />
+      <sub>1. Connection Config（关 Local VPN，Reachable: Yes）</sub>
+    </td>
+    <td align="center">
+      <img src="assets/sidestore-health-check.jpg" alt="SideStore Health Check 三项全绿" width="220" /><br />
+      <sub>2. Health Check（核心连通性三项全绿）</sub>
+    </td>
+    <td align="center">
+      <img src="assets/surge-recent-requests.jpg" alt="Surge 最近请求：10.7.0.1 回环与代理并行" width="220" /><br />
+      <sub>3. Surge 请求（10.7.0.1:49152 与代理请求并行）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="assets/sidestore-refreshing.jpg" alt="SideStore 正在刷新" width="220" /><br />
+      <sub>4. 保持 Surge 为唯一 VPN 直接刷新</sub>
+    </td>
+    <td align="center" colspan="2">
+      <img src="assets/sidestore-refreshed.jpg" alt="SideStore 刷新完成有效期 7 天" width="220" /><br />
+      <sub>5. 刷新完成（Expires in 7 DAYS）</sub>
+    </td>
+  </tr>
+</table>
+
 ## 排障（按计数器分界）
 
+- **Surge 报错 `Tailscale session not ready within 30s`**：Surge 内置 Tailscale 节点自身未完成初始化。
+  - 检查 `allow-peer-access = true` 与 `peer-passthrough-ports` 是否误写进了 `[Proxy]` 行（必须写在对应的 `[Tailscale <section-name>]` 段落内）；
+  - 检查 `auth-key` 是否过期或未完成交互登录；若国内直连 Tailscale 控制面超时，请按上文给该策略配置 `underlying-proxy`。
 - **刷新失败，且 `prerouting` 计数为 0**：流量没有到达反射主机。
   - 检查 Surge 的 `tun-included-routes` 是否包含 `10.7.0.1/32`；
   - 检查 `IP-CIDR,10.7.0.1/32,<策略名>,no-resolve` 是否靠前、是否真的命中 Tailscale 策略（可用 Surge 规则测试 / MCP 验证）；
   - 检查 Tailscale 后台是否真的批准了 `10.7.0.1/32`（`PrimaryRoutes` 里必须可见）；
   - 检查 Surge 的 Tailscale 节点是否在线、修改配置后是否重载/重连过 Surge。
-- **`prerouting` 计数增长，但刷新仍失败**：回程或端口直通问题。
+- **`prerouting` 计数增长，但刷新仍失败 / 出现大量连续端口 `Connection refused (POSIX:61)`**：回程、端口直通或 iOS 端口漂移问题。
   - 检查 `postrouting` 计数是否同步增长；
   - 检查反射主机 `FORWARD` 链是否被 Docker、ufw、firewalld 或其他 nft 规则 `DROP`；
-  - 检查 `[Tailscale <section-name>]` 中 `allow-peer-access = true` 与 `peer-passthrough-ports = 49152-65535` 是否齐全且拼写正确；
+  - 检查 `[Tailscale <section-name>]` 中 `allow-peer-access = true` 与 `peer-passthrough-ports = 49152-65535` 是否齐全且拼写正确（生效后 Surge 最近请求中不应看到来自反射主机 Tailscale IP 的入站记录）；
+  - 若看到 `10.7.0.1:49152 → 49153 → ...` 连续逐端口报 `Connection refused`，通常是 iPhone 长时间未重启导致 `remotepairingd` 端口漂移，**重启一次 iPhone** 将端口复位回 `49152` 即可；此外探测过程中少量未监听候选端口秒回 `Connection refused` 属正常现象，只要最终命中活跃连接即可；
   - 检查应用侧设置（如 SideStore 的 `Use Local VPN` 是否关闭、`Device IP` 是否为 `10.7.0.1`）以及手机是否连在 Wi-Fi 上。
-- **回环成功，但下载/更新慢或失败**：那是 Surge 代理规则或上游节点本身的问题，与外部反射无关。
+- **回环成功，但刷新耗时过长（1–2 分钟）或下载失败**：
+  - 刷新耗时久多为跨海反射双倍传包 + IPv4/IPv6 路径抖动导致，建议给 Tailscale 策略挂**同区优质前置代理（`underlying-proxy`）**，或迁至内网/国内低延迟反射主机，并开启网卡 `rx-udp-gro-forwarding`；
+  - 下载/更新本身慢或失败则属 Surge 代理规则或上游节点问题，与外部反射无关。
 
 > **已知限制**：BariStore 的探测据报无法通过远程反射（`barismd/BariStore#91`），本方案主要面向 SideStore 等常规 `10.7.0.1` 回环场景。已安装 LocalDevVPN 的设备请勿卸载，也不要开启「卸载未使用的 App」，留作应急兜底。
 

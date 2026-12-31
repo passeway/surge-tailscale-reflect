@@ -55,8 +55,9 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
      - Note to user: setting `peer-passthrough-ports` replaces Surge's defaults (TCP 5900 / UDP 5900-5909 for Apple Screen Sharing). If they use Screen Sharing, include `5900-5909, 49152-65535`.
      - Never include Surge's own local service ports (such as HTTP API `6171`), and flag that `49152-65535` bypasses Surge's rule engine for tailnet peer traffic on those ephemeral ports (needed for SideStore lockdownd `62078` and dynamic RSD ports).
    - **`[General]` and `[Rule]`** (choose one):
-     - **Module approach (recommended)**: give the user `surge-reflect.sgmodule` with `MyTailscale` replaced by their actual `[Proxy]` Tailscale policy name. It sets `ipv6-vif = off` (flag that this is global), `tun-included-routes = %INSERT% 10.7.0.1/32`, and prepends `IP-CIDR,10.7.0.1/32,<policy-name>,no-resolve`.
+     - **Module approach (recommended)**: give the user `surge-reflect.sgmodule` with `MyTailscale` replaced by their actual `[Proxy]` Tailscale policy name (Surge modules can only reference policies already defined in the main profile). It sets `ipv6-vif = off` (flag that this is global), `tun-included-routes = %INSERT% 10.7.0.1/32`, and prepends `IP-CIDR,10.7.0.1/32,<policy-name>,no-resolve`.
      - **Direct profile approach**: set `ipv6-vif = off`, merge `10.7.0.1/32` into `tun-included-routes`, and place `IP-CIDR,10.7.0.1/32,<policy-name>,no-resolve` near the top of `[Rule]`.
+   - **Performance tip (`underlying-proxy`)**: if the reflector host is overseas/high-latency or direct connection suffers packet loss or IPv4/IPv6 flapping, suggest setting `underlying-proxy = <low-latency UDP-capable proxy in the same region>` on the Tailscale `[Proxy]` policy (or enabling `ethtool -K <nic> rx-udp-gro-forwarding on rx-gro-list off` on the Linux reflector).
    - If Surge MCP is connected, run a rule-match check for `10.7.0.1` to verify it resolves to the Tailscale policy.
 4. **App side (SideStore example)**:
    - Turn off `Use Local VPN`, set `Device IP` to `10.7.0.1`. Keep iPhone connected to internet-capable Wi-Fi during refresh.
@@ -69,10 +70,15 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 
 ## Troubleshoot by counter
 
+- **Surge reports `Tailscale session not ready within 30s`**: Surge's embedded Tailscale policy did not finish connecting to the control plane.
+  - Check that `allow-peer-access` and `peer-passthrough-ports` are placed inside `[Tailscale <section-name>]` rather than inline on the `[Proxy]` line; check `auth-key` / interactive login; if direct access to `controlplane.tailscale.com` times out, add `underlying-proxy` to the Tailscale policy.
 - **Fails, `prerouting` counter is 0**: traffic never reached the reflector.
   - Check `tun-included-routes` includes `10.7.0.1/32`, rule order/match hits the Tailscale policy, `PrimaryRoutes` actually contains `10.7.0.1/32`, Surge's Tailscale node is online, and Surge was reloaded/reconnected after edits.
-- **`prerouting` counts, but refresh still fails**: return path or passthrough issue.
-  - Check `postrouting` counter, host `FORWARD` policy (Docker / ufw / firewalld / custom nft rules), `allow-peer-access = true` and `peer-passthrough-ports = 49152-65535` inside `[Tailscale <section-name>]`, app settings (`Use Local VPN` off, `Device IP = 10.7.0.1`), and Wi-Fi connectivity.
+- **`prerouting` counts, but refresh still fails / `Connection refused (POSIX:61)`**: return path, passthrough, or iOS port drift issue.
+  - Check `postrouting` counter, host `FORWARD` policy (Docker / ufw / firewalld / custom nft rules), `allow-peer-access = true` and `peer-passthrough-ports = 49152-65535` inside `[Tailscale <section-name>]` (when active, inbound packets from the reflector IP should not appear in Surge's Recent Requests), app settings (`Use Local VPN` off, `Device IP = 10.7.0.1`), and Wi-Fi connectivity.
+  - If logs show sequential port scanning (`49152 -> 49153 -> ...`) returning `Connection refused`, iOS `remotepairingd` likely drifted to a high port after long uptime; ask the user to reboot the iPhone to reset it to `49152`.
+- **Loopback succeeds, but refresh is very slow (1-2 min)**:
+  - Usually caused by cross-border double-hop transfer of the signed `.ipa` or IPv4/IPv6 endpoint flapping. Recommend chaining the Tailscale policy via a same-region UDP-capable `underlying-proxy`, moving the reflector closer (LAN/domestic host), and enabling `ethtool -K <nic> rx-udp-gro-forwarding on rx-gro-list off`.
 - **Loopback succeeds, but downloads fail or stall**: separate Surge proxy/upstream issue, unrelated to the reflector.
 - **Known limits**: BariStore's probe reportedly fails across a remote reflector (`barismd/BariStore#91`). Advise the user not to uninstall LocalDevVPN if they still have it installed.
 
