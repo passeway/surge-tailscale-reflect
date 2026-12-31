@@ -84,9 +84,10 @@ sudo /usr/local/sbin/surge-reflect.sh status
 
 ## Surge 配置
 
-### 第 1 步：主配置补充两行（必改）
+### 第 1 步：开启节点对端访问与直通端口（必改）
 
-在主配置中保留原有 `[Proxy]` 与 `[Tailscale <section-name>]` 字段（`auth-key`、`hostname` 等不变），在 `[Tailscale <section-name>]` 段落内追加：
+- **方式 1（App 图形界面，推荐）**：在 Surge 中编辑你的 Tailscale 节点 → 进入 **高级** → 开启 **允许对端访问**，并将 **直通端口** 设为 `49152-65535`。
+- **方式 2（纯文本主配置）**：在原有的 `[Tailscale <section-name>]` 段落内追加两行（保留原有 `auth-key`、`hostname` 等字段）：
 
 ```ini
 [Proxy]
@@ -97,6 +98,14 @@ MyTailscale = tailscale, section-name = my-ts
 allow-peer-access = true
 peer-passthrough-ports = 49152-65535
 ```
+
+<details>
+<summary><strong>查看截图：Surge Tailscale 节点「高级」设置参考</strong></summary>
+<br />
+<p align="center">
+  <img src="assets/surge-tailscale-advanced.jpg" alt="Surge Tailscale 节点高级设置：开启允许对端访问与直通端口 49152-65535" width="260" />
+</p>
+</details>
 
 > [!IMPORTANT]
 > - `allow-peer-access` 与 `peer-passthrough-ports` **必须写在 `[Tailscale <section-name>]` 段落内**，不要拼在 `[Proxy]` 同一行。
