@@ -57,15 +57,16 @@
 git clone https://github.com/passeway/surge-tailscale-reflect.git
 cd surge-tailscale-reflect
 
-# 单设备（不改动仓库模板文件）
+# 单设备：100.x.x.x 填 Surge 内置 Tailscale 节点分配到的 IPv4
 sudo ./install.sh 100.x.x.x
 
-# 多设备（例如 iPhone + iPad 共用一台反射主机）
+# 多设备（例如 iPhone + iPad 的 Surge 节点 IP，逗号分隔）
 sudo ./install.sh 100.x.x.1,100.x.x.2
 ```
 
 > [!NOTE]
-> 脚本会自动开启并持久化 IPv4 转发、尝试开启默认网卡 UDP GRO 转发加速、保留主机现有子网路由（自动过滤 Exit Node 默认路由 `0.0.0.0/0` 与 `::/0`）并兼容 Docker `FORWARD DROP`。后续更换或增删设备 IP 时直接重跑 `./install.sh <新IP列表>` 即可无残留更新。
+> - 参数中的 `100.x.x.x` 必须是 **iOS 端 Surge 内置 Tailscale 策略分配到的 IPv4**（可在 Tailscale Admin Console 或反射主机执行 `tailscale status` 查看），**不要填成反射主机自身 IP 或官方 Tailscale App 的 IP**。
+> - 脚本会自动开启并持久化 IPv4 转发、尝试开启默认网卡 UDP GRO 转发加速、保留主机现有子网路由（自动过滤 Exit Node 默认路由 `0.0.0.0/0` 与 `::/0`）并兼容 Docker `FORWARD DROP`。后续更换或增删设备 IP 时直接重跑 `./install.sh <新IP列表>` 即可无残留更新。
 
 ### 2. 在 Tailscale 后台批准路由
 
