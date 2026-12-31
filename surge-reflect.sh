@@ -144,10 +144,20 @@ import json, sys
 field, scope, exclude, filter_def = sys.argv[1:5]
 try:
     data = json.load(sys.stdin)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    obj = data.get("Self") if scope == "self" else data
+    if obj is None:
+        obj = {}
+    if not isinstance(obj, dict):
+        sys.exit(1)
+    routes = obj.get(field)
+    if routes is None:
+        routes = []
+    if not isinstance(routes, list):
+        sys.exit(1)
 except Exception:
     sys.exit(1)
-obj = (data.get("Self") or {}) if scope == "self" else data
-routes = obj.get(field) or []
 skip = {"0.0.0.0/0", "::/0"} if filter_def == "1" else set()
 for r in routes:
     if isinstance(r, str) and r and r != exclude and r not in skip:
@@ -180,8 +190,8 @@ for r in routes:
 read_primary_routes() {
   local exclude="${1:-}"
   local json
-  json="$(tailscale status --self --json 2>/dev/null || true)"
-  [[ -n "${json}" ]] || return 0
+  json="$(tailscale status --self --json 2>/dev/null)" || return 1
+  [[ -n "${json}" ]] || return 1
   extract_routes_json "${json}" "PrimaryRoutes" "self" "${exclude}" "1"
 }
 

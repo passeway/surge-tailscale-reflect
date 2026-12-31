@@ -15,6 +15,13 @@ SERVICE_SRC="surge-reflect.service"
 SERVICE_DST="${SERVICE_DST:-/etc/systemd/system/surge-reflect.service}"
 SYSCTL_DST="${SYSCTL_DST:-/etc/sysctl.d/99-surge-reflect.conf}"
 
+ARG="${1:-}"
+
+if [[ "${ARG}" == "-h" || "${ARG}" == "--help" ]]; then
+  echo "Usage: sudo $0 [IOS_IP[,IOS_IP2...] | --uninstall]"
+  exit 0
+fi
+
 if [[ "${SKIP_ROOT_CHECK:-0}" != "1" && "${EUID}" -ne 0 ]]; then
   echo "Please run as root (e.g. sudo $0 [IOS_IP|--uninstall])." >&2
   exit 1
@@ -90,13 +97,6 @@ warn_if_non_cgnat_list() {
     fi
   done
 }
-
-ARG="${1:-}"
-
-if [[ "${ARG}" == "-h" || "${ARG}" == "--help" ]]; then
-  echo "Usage: sudo $0 [IOS_IP[,IOS_IP2...] | --uninstall]"
-  exit 0
-fi
 
 if [[ "${ARG}" == "--uninstall" || "${ARG}" == "uninstall" ]]; then
   if command -v systemctl >/dev/null 2>&1; then

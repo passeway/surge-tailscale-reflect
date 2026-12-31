@@ -181,23 +181,31 @@ IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24,10.7.0.1/32$' "${LOG_FILE}"
 echo "PASS 3: pending & HA routes preserved while Exit Node 0.0.0.0/0 and ::/0 filtered"
 
-# Test 4: Malformed non-empty debug prefs MUST abort without falling back to PrimaryRoutes
+# Test 4: Malformed/non-object debug prefs or empty status fallback MUST abort cleanly
 : > "${LOG_FILE}"
-export MOCK_TS_PREFS_JSON='{corrupted prefs json'
-export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"]}}'
+for bad_prefs in '{corrupted prefs json' '[]' '{"AdvertiseRoutes":"not-a-list"}'; do
+  export MOCK_TS_PREFS_JSON="${bad_prefs}"
+  export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"]}}'
+  if IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+    echo "FAIL: malformed debug prefs '${bad_prefs}' did not abort" >&2
+    exit 1
+  fi
+done
+unset MOCK_TS_PREFS_JSON || true
+export MOCK_TS_JSON=''
 if IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
-  echo "FAIL: malformed debug prefs fell back to PrimaryRoutes instead of aborting" >&2
+  echo "FAIL: empty tailscale status JSON did not abort" >&2
   exit 1
 fi
 if grep -q '^tailscale set ' "${LOG_FILE}"; then
-  echo "FAIL: called tailscale set after malformed debug prefs" >&2
+  echo "FAIL: called tailscale set after route read failure" >&2
   exit 1
 fi
 if grep -q '^nft -f -$' "${LOG_FILE}"; then
   echo "FAIL: mutated nft before validating existing routes" >&2
   exit 1
 fi
-echo "PASS 4: malformed debug prefs aborts cleanly without mutating state or clobbering pending routes"
+echo "PASS 4: malformed/empty route JSON aborts cleanly without mutating state"
 
 # Test 5: Multi-device support (comma-separated, whitespace trimmed, deduplicated) + full remove
 : > "${LOG_FILE}"
@@ -391,7 +399,17 @@ if PATH="${NO_JSON_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
 fi
 echo "PASS 14: fails cleanly when neither python3 nor jq is installed"
 
-# Test 15: Anti-drift contract check between surge-reflect.sh and install.sh validators
+# Test 15: Anti-drift contract check + --help without root + non-root status warning (in non-root CI)
+SKIP_ROOT_CHECK=0 "${INSTALLER}" --help | grep -q '^Usage:'
+if (( EUID != 0 )); then
+  NONROOT_STATUS="$(SKIP_ROOT_CHECK=0 "${SCRIPT}" status)"
+  grep -q 'WARNING: run with sudo/root' <<< "${NONROOT_STATUS}"
+  grep -q '(requires root: run with sudo)' <<< "${NONROOT_STATUS}"
+  if SKIP_ROOT_CHECK=0 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+    echo "FAIL: non-root apply succeeded when SKIP_ROOT_CHECK=0" >&2
+    exit 1
+  fi
+fi
 python3 - "${SCRIPT}" "${INSTALLER}" <<'PY'
 import re, sys
 
@@ -406,6 +424,6 @@ for fn in ("validate_ipv4", "validate_ios_ip"):
     a, b = extract_fn(s_path, fn), extract_fn(i_path, fn)
     assert a == b, f"{fn} drifted between surge-reflect.sh and install.sh!"
 PY
-echo "PASS 15: validate_ipv4 and validate_ios_ip are identical across scripts"
+echo "PASS 15: anti-drift validators, --help without root, and non-root guards verified"
 
 echo "ALL TESTS PASSED"
