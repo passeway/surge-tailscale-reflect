@@ -2,9 +2,10 @@
 # Install, update, or uninstall the Surge Tailscale reflector systemd service.
 #
 # Usage:
-#   sudo ./install.sh 100.64.1.2     # install or update iPhone Tailscale IP
-#   sudo ./install.sh                # read IOS_IP from surge-reflect.service
-#   sudo ./install.sh --uninstall    # stop service and remove installed files
+#   sudo ./install.sh 100.64.1.2               # single device
+#   sudo ./install.sh 100.64.1.2,100.64.1.3    # multiple devices (e.g. iPhone + iPad)
+#   sudo ./install.sh                          # read IOS_IP from surge-reflect.service
+#   sudo ./install.sh --uninstall              # stop service and remove installed files
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -45,10 +46,42 @@ validate_ios_ip() {
   return 0
 }
 
+normalize_ios_ips() {
+  local raw="$1"
+  local item trimmed existing out=""
+  local -a parsed=()
+  local -a result=()
+  local dup=0
+
+  [[ -n "${raw}" && "${raw}" != *, && "${raw}" != ,* && "${raw}" != *,,* ]] || return 1
+  IFS=',' read -r -a parsed <<< "${raw}"
+  for item in "${parsed[@]}"; do
+    trimmed="${item#"${item%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    validate_ios_ip "${trimmed}" || return 1
+    dup=0
+    if (( ${#result[@]} > 0 )); then
+      for existing in "${result[@]}"; do
+        if [[ "${existing}" == "${trimmed}" ]]; then
+          dup=1
+          break
+        fi
+      done
+    fi
+    if (( dup == 0 )); then
+      result+=("${trimmed}")
+      out="${out:+${out},}${trimmed}"
+    fi
+  done
+
+  [[ -n "${out}" ]] || return 1
+  printf '%s\n' "${out}"
+}
+
 ARG="${1:-}"
 
 if [[ "${ARG}" == "-h" || "${ARG}" == "--help" ]]; then
-  echo "Usage: sudo $0 [IOS_IP | --uninstall]"
+  echo "Usage: sudo $0 [IOS_IP[,IOS_IP2...] | --uninstall]"
   exit 0
 fi
 
@@ -73,15 +106,16 @@ for cmd in tailscale nft systemctl; do
 done
 
 if [[ -n "${ARG}" ]]; then
-  if ! validate_ios_ip "${ARG}"; then
-    echo "Invalid IOS_IP: '${ARG}' (expected a valid non-loopback IPv4 like 100.64.1.2)" >&2
+  EFFECTIVE_IP="$(normalize_ios_ips "${ARG}" || true)"
+  if [[ -z "${EFFECTIVE_IP}" ]]; then
+    echo "Invalid IOS_IP: '${ARG}' (expected valid non-loopback IPv4 like 100.64.1.2 or 100.64.1.2,100.64.1.3)" >&2
     exit 1
   fi
-  EFFECTIVE_IP="${ARG}"
 else
-  EFFECTIVE_IP="$(awk -F= '/^Environment=IOS_IP=/{print $3; exit}' "${SERVICE_SRC}" || true)"
-  if [[ -z "${EFFECTIVE_IP}" || "${EFFECTIVE_IP}" == "100.x.x.x" ]] || ! validate_ios_ip "${EFFECTIVE_IP}"; then
-    echo "Pass iPhone Tailscale IP (sudo ./install.sh 100.x.x.x) or edit IOS_IP in ${SERVICE_SRC} first." >&2
+  RAW_SVC_IP="$(awk '/^Environment=/{sub(/^Environment=/,""); gsub(/^"|"$/,""); if(sub(/^IOS_IP=/,"")){print; exit}}' "${SERVICE_SRC}" || true)"
+  EFFECTIVE_IP="$(normalize_ios_ips "${RAW_SVC_IP}" || true)"
+  if [[ -z "${EFFECTIVE_IP}" || "${RAW_SVC_IP}" == "100.x.x.x" ]]; then
+    echo "Pass iOS Tailscale IP(s) (sudo ./install.sh 100.x.x.x) or edit IOS_IP in ${SERVICE_SRC} first." >&2
     exit 1
   fi
 fi
@@ -97,7 +131,7 @@ install -m 0755 surge-reflect.sh "${BIN_DST}"
 
 TMP_SVC="$(mktemp "$(dirname "${SERVICE_DST}")/.surge-reflect.service.XXXXXX")"
 trap 'rm -f "${TMP_SVC}"' EXIT
-sed "s|^Environment=IOS_IP=.*|Environment=IOS_IP=${EFFECTIVE_IP}|" "${SERVICE_SRC}" > "${TMP_SVC}"
+sed "s|^Environment=.*IOS_IP=.*|Environment=IOS_IP=${EFFECTIVE_IP}|" "${SERVICE_SRC}" > "${TMP_SVC}"
 chmod 0644 "${TMP_SVC}"
 mv -f "${TMP_SVC}" "${SERVICE_DST}"
 trap - EXIT

@@ -40,9 +40,8 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 
 1. **Reflector host**:
    - Copy `surge-reflect.sh`, `surge-reflect.service`, and `install.sh` to the Linux reflector host.
-   - Run `sudo ./install.sh <IOS_IP>` (or edit `Environment=IOS_IP=...` in `surge-reflect.service` and run `sudo ./install.sh`). Re-running `install.sh` with a new IP stops the previous service first so stale rules are cleaned cleanly.
-   - Warn the user: `surge-reflect.sh` preserves routes currently in `PrimaryRoutes` (already approved). Any previously advertised but still-unapproved routes will be dropped unless approved first.
-   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot, enables best-effort `ethtool` UDP GRO forwarding, advertises `10.7.0.1/32`, loads an independent nft table `ip surge_reflect` restricted strictly to `IOS_IP`, and inserts an `iptables` hairpin `ACCEPT` rule if Docker set `FORWARD` to `DROP`.
+   - Run `sudo ./install.sh <IOS_IP>` (supports comma-separated multi-device IPs like `100.64.1.2,100.64.1.3`, or edit `Environment=IOS_IP=...` in `surge-reflect.service` and run `sudo ./install.sh`). Re-running `install.sh` with updated IPs stops the previous service first so stale rules are cleaned cleanly.
+   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot, enables best-effort `ethtool` UDP GRO forwarding, preserves existing routes from `tailscale debug prefs` (`AdvertiseRoutes`, falling back to `PrimaryRoutes`), advertises `10.7.0.1/32`, loads an independent nft table `ip surge_reflect` with per-device DNAT/SNAT counters, and inserts `iptables` hairpin `ACCEPT` rules if Docker set `FORWARD` to `DROP`.
 2. **Tailscale admin console**:
    - User approves `10.7.0.1/32` under Machines -> reflector host -> subnet routes.
    - Verify with `sudo /usr/local/sbin/surge-reflect.sh status` that `PrimaryRoutes` includes `10.7.0.1/32` before proceeding.

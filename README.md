@@ -1,5 +1,8 @@
 # Surge Tailscale 外部反射（替代 `[IP Rewrite] reflect` 回环 / LocalDevVPN）
 
+[![CI](https://github.com/passeway/surge-tailscale-reflect/actions/workflows/ci.yml/badge.svg)](https://github.com/passeway/surge-tailscale-reflect/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 > **这是一个给个人 AI 助理用的 Skill 与部署仓库。** 把仓库交给你的 AI 助理并让它阅读 `SKILL.md`，它会按流程完成反射主机侦察、脚本部署指引、Surge 配置/模块生成与排障；如已接入 Surge MCP，还可直接辅助检查状态、做规则命中验证与开关模块。你只需在反射主机执行 `sudo` 安装、在 Tailscale 后台批准路由并粘贴 Surge 配置。
 
 自 **Surge iOS 6.2.0 / Surge Mac 6.13.0** 起，官方移除了 `[IP Rewrite]` 中的 `reflect` 动作，旧的 `10.7.0.1 = reflect` 本地回环配置即使保留也不会生效。依赖 `10.7.0.1` 回环的应用（最常见是 SideStore 刷新）若切去 LocalDevVPN，会顶掉 Surge 的唯一 iOS VPN 槽位（导致无法在 SideStore 中通过代理直接拉取 GitHub 更新），且 LocalDevVPN 已从 App Store 下架。
@@ -31,10 +34,14 @@
 
 ### 1. 反射主机部署
 
-方式 A（推荐，直接传参，不改动仓库模板文件）：
+方式 A（推荐，直接传参，不改动仓库模板文件；支持逗号分隔多个 iOS 设备如 iPhone + iPad）：
 
 ```bash
+# 单设备
 sudo ./install.sh 100.x.x.x
+
+# 多设备（例如 iPhone + iPad 共用一台反射主机）
+sudo ./install.sh 100.x.x.1,100.x.x.2
 ```
 
 方式 B（先编辑 `surge-reflect.service` 中的 `Environment=IOS_IP=100.x.x.x`，再安装）：
@@ -47,10 +54,10 @@ sudo ./install.sh
 - 开启并持久化 `net.ipv4.ip_forward = 1`（写入 `/etc/sysctl.d/99-surge-reflect.conf`）；
 - 自动尝试为默认网卡开启 Tailscale 推荐的 UDP GRO 转发加速（`rx-udp-gro-forwarding on`，网卡不支持时静默跳过，可通过 `ENABLE_UDP_GRO=0` 关闭）；
 - 开机自启时自动等待 `tailscaled` 就绪拿到 IPv4（默认最多 15 秒），避免开机竞态失败；
-- 读取主机已批准的 `PrimaryRoutes`，在其基础上拼接并通告 `10.7.0.1/32`（**注意**：若主机此前有「已通告但未批准」的路由，请先到后台批准后再运行，否则会被清理）；
-- 创建独立 nftables 表 `ip surge_reflect`，仅匹配指定 `IOS_IP` 发往 `10.7.0.1` 的流量；
-- 若检测到 Docker 将 `iptables` 的 `FORWARD` 策略设为 `DROP`，自动插入一条 `tailscale0` hairpin 放行规则；
-- **支持重复执行无残留更新**：更换 iPhone IP 时直接重跑 `sudo ./install.sh <新IP>`，脚本会先停止旧服务清理旧规则，再原子更新并重启生效。
+- 优先读取本机 `tailscale debug prefs` 中已配置的 `AdvertiseRoutes`（不可用时回退 `PrimaryRoutes`），在其基础上无损拼接 `10.7.0.1/32`，不会误删已有待批准路由或 HA 子网路由；
+- 创建独立 nftables 表 `ip surge_reflect`，为每个指定的 iOS 设备生成独立的 DNAT/SNAT 规则与计数器；
+- 若检测到 Docker 将 `iptables` 的 `FORWARD` 策略设为 `DROP`，自动为每个设备插入 `tailscale0` hairpin 放行规则；
+- **支持重复执行无残留更新**：更换或增删设备 IP 时直接重跑 `sudo ./install.sh <新IP列表>`，脚本会先停止旧服务清理旧规则，再原子更新并重启生效。
 
 ### 2. Tailscale 后台批准子网路由
 
@@ -101,9 +108,15 @@ tun-included-routes = 10.7.0.1/32
 IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve
 ```
 
-#### 方式 B：使用附带的 Surge 参数化模块（推荐，支持一键导入与开关）
+#### 方式 B：使用附带的 Surge 参数化模块（推荐，支持 URL 一键导入与开关）
 
-直接导入仓库中的 `surge-reflect.sgmodule`（支持 `#!arguments` 参数表），在 Surge 模块参数里将 `policy` 改为你主配置 `[Proxy]` 中实际的 Tailscale 策略名并启用即可。模块会自动：
+在 Surge → **模块** → **安装新模块** → **从 URL 下载**，粘贴以下地址：
+
+```text
+https://raw.githubusercontent.com/passeway/surge-tailscale-reflect/main/surge-reflect.sgmodule
+```
+
+导入后点击该模块的 **参数**，将 `policy` 改为你主配置 `[Proxy]` 中实际的 Tailscale 策略名并启用即可。模块会自动：
 - 设置 `ipv6-vif = off`；
 - 通过 `tun-included-routes = %INSERT% 10.7.0.1/32` 合并插入路由而不覆盖你原有的 `tun-included-routes`；
 - 在 `[Rule]` 最前方插入 `IP-CIDR,10.7.0.1/32,{{{policy}}},no-resolve`。
@@ -161,24 +174,27 @@ sudo nft list table ip surge_reflect
 <table>
   <tr>
     <td align="center">
-      <img src="assets/sidestore-connection-config.jpg" alt="SideStore Connection Config 设置" width="220" /><br />
+      <img src="assets/sidestore-connection-config.jpg" alt="SideStore Connection Config 设置" width="240" /><br />
       <sub>1. Connection Config（关 Local VPN，Reachable: Yes）</sub>
     </td>
     <td align="center">
-      <img src="assets/sidestore-health-check.jpg" alt="SideStore Health Check 三项全绿" width="220" /><br />
+      <img src="assets/sidestore-health-check.jpg" alt="SideStore Health Check 三项全绿" width="240" /><br />
       <sub>2. Health Check（核心连通性三项全绿）</sub>
     </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
     <td align="center">
       <img src="assets/surge-recent-requests.jpg" alt="Surge 最近请求：10.7.0.1 回环与代理并行" width="220" /><br />
-      <sub>3. Surge 请求（10.7.0.1:49152 与代理请求并行）</sub>
+      <sub>3. Surge 请求（10.7.0.1:49152 与代理并行）</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center">
       <img src="assets/sidestore-refreshing.jpg" alt="SideStore 正在刷新" width="220" /><br />
       <sub>4. 保持 Surge 为唯一 VPN 直接刷新</sub>
     </td>
-    <td align="center" colspan="2">
+    <td align="center">
       <img src="assets/sidestore-refreshed.jpg" alt="SideStore 刷新完成有效期 7 天" width="220" /><br />
       <sub>5. 刷新完成（Expires in 7 DAYS）</sub>
     </td>

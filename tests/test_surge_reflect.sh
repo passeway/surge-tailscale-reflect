@@ -17,13 +17,16 @@ SVC_FILE="${TMPDIR}/surge-reflect.service"
 mkdir -p "${MOCK_BIN}"
 
 cat > "${SVC_FILE}" <<'EOF'
-Environment=IOS_IP=100.64.9.9
+Environment="IOS_IP=100.64.9.9,100.64.9.10"
 EOF
 
 cat > "${MOCK_BIN}/tailscale" <<'EOF'
 #!/usr/bin/env bash
 echo "tailscale $*" >> "${MOCK_LOG}"
 if [[ "$1" == "ip" && "$2" == "-4" ]]; then
+  if [[ "${MOCK_TS_OFFLINE:-0}" == "1" ]]; then
+    exit 1
+  fi
   if [[ -n "${MOCK_TS_RETRY_FILE:-}" && -f "${MOCK_TS_RETRY_FILE}" ]]; then
     count="$(cat "${MOCK_TS_RETRY_FILE}")"
     if (( count > 0 )); then
@@ -32,6 +35,12 @@ if [[ "$1" == "ip" && "$2" == "-4" ]]; then
     fi
   fi
   echo "100.64.0.10"
+elif [[ "$1" == "debug" && "$2" == "prefs" ]]; then
+  if [[ -n "${MOCK_TS_PREFS_JSON:-}" ]]; then
+    printf '%s\n' "${MOCK_TS_PREFS_JSON}"
+  else
+    exit 1
+  fi
 elif [[ "$1" == "status" ]]; then
   printf '%s\n' "${MOCK_TS_JSON}"
 fi
@@ -42,6 +51,8 @@ cat > "${MOCK_BIN}/nft" <<'EOF'
 echo "nft $*" >> "${MOCK_LOG}"
 if [[ "$1" == "-f" && "$2" == "-" ]]; then
   cat > "${MOCK_NFT_DUMP}"
+elif [[ "$1" == "list" && "$2" == "ruleset" ]]; then
+  printf '%s\n' "${MOCK_NFT_RULESET:-}"
 elif [[ "$1" == "list" ]]; then
   cat "${MOCK_NFT_DUMP}" 2>/dev/null || true
 fi
@@ -61,11 +72,17 @@ echo "iptables $*" >> "${MOCK_LOG}"
 if [[ "$1" == "-S" ]]; then
   echo "-P FORWARD DROP"
 elif [[ "$1" == "-C" ]]; then
-  [[ -f "${MOCK_IPT_FLAG}" ]]
+  grep -qxF -- "$*" "${MOCK_IPT_STORE}" 2>/dev/null
 elif [[ "$1" == "-I" ]]; then
-  touch "${MOCK_IPT_FLAG}"
+  # Normalize "-I FORWARD 1 ..." to "-C FORWARD ..." for membership checks
+  shift 3
+  echo "-C FORWARD $*" >> "${MOCK_IPT_STORE}"
 elif [[ "$1" == "-D" ]]; then
-  rm -f "${MOCK_IPT_FLAG}"
+  shift 2
+  if [[ -f "${MOCK_IPT_STORE}" ]]; then
+    grep -vxF -- "-C FORWARD $*" "${MOCK_IPT_STORE}" > "${MOCK_IPT_STORE}.tmp" || true
+    mv "${MOCK_IPT_STORE}.tmp" "${MOCK_IPT_STORE}"
+  fi
 fi
 EOF
 
@@ -104,15 +121,15 @@ chmod +x "${MOCK_BIN}"/*
 export PATH="${MOCK_BIN}:${PATH}"
 export MOCK_LOG="${LOG_FILE}"
 export MOCK_NFT_DUMP="${TMPDIR}/nft.rules"
-export MOCK_IPT_FLAG="${TMPDIR}/ipt.present"
+export MOCK_IPT_STORE="${TMPDIR}/ipt.rules"
 export MOCK_SVC_ACTIVE="${TMPDIR}/svc.active"
 export SYSCTL_FILE="${SYSCTL_OUT}"
 export SERVICE_FILE="${SVC_FILE}"
 export SKIP_ROOT_CHECK="1"
 export TAILSCALE_WAIT_SECS="3"
 
-# Test 1: Reject invalid, octal/leading-zero, loopback, reflect-self, and injection IPs
-for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127.0.0.1" "0.0.0.0" "100.64.1.2; id" ""; do
+# Test 1: Reject invalid, octal/leading-zero, loopback, reflect-self, empty list items, and injection IPs
+for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127.0.0.1" "0.0.0.0" "100.64.1.2; id" "100.64.1.2," ",100.64.1.2" "100.64.1.2,10.7.0.1" ""; do
   if IOS_IP="${bad_ip}" "${SCRIPT}" >/dev/null 2>&1; then
     echo "FAIL: surge-reflect.sh accepted bad IP '${bad_ip}'" >&2
     exit 1
@@ -120,8 +137,10 @@ for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127
 done
 echo "PASS 1: bad/octal/loopback/injection IOS_IP rejected"
 
-# Test 2: Apply with null PrimaryRoutes + Docker FORWARD DROP + UDP GRO
+# Test 2: Apply with null PrimaryRoutes + fallback (debug prefs unavailable) + Docker FORWARD DROP + UDP GRO
 : > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+unset MOCK_TS_PREFS_JSON || true
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null,"Addrs":["203.0.113.99:41641"]}}'
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=10.7.0.1/32$' "${LOG_FILE}"
@@ -130,71 +149,94 @@ grep -q 'oifname "tailscale0" ip saddr 100.64.1.2 ip daddr 100.64.1.2 counter sn
 grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
 grep -q '^ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off$' "${LOG_FILE}"
 grep -q '^net.ipv4.ip_forward = 1$' "${SYSCTL_OUT}"
-echo "PASS 2: apply with null PrimaryRoutes + Docker FORWARD DROP + UDP GRO"
+echo "PASS 2: single-device apply + PrimaryRoutes fallback + Docker FORWARD DROP + UDP GRO"
 
-# Test 3: Apply preserving existing routes and deduplicating 10.7.0.1/32
+# Test 3: Preserve pending/HA routes via tailscale debug prefs (AdvertiseRoutes)
 : > "${LOG_FILE}"
-export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24","10.7.0.1/32","10.0.0.0/24"],"Addrs":["203.0.113.99:41641"]}}'
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":["192.168.1.0/24","10.10.0.0/24","10.7.0.1/32"]}'
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"],"Addrs":["203.0.113.99:41641"]}}'
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
-grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.0.0.0/24,10.7.0.1/32$' "${LOG_FILE}"
-echo "PASS 3: existing PrimaryRoutes preserved & deduplicated"
+grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24,10.7.0.1/32$' "${LOG_FILE}"
+echo "PASS 3: pending & HA routes preserved via tailscale debug prefs"
 
-# Test 4: Boot-time retry waits for tailscale ip -4 to become ready
+# Test 4: Multi-device support (comma-separated, whitespace trimmed, deduplicated) + full remove
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+IOS_IP="100.64.1.2, 100.64.1.3, 100.64.1.2" "${SCRIPT}" >/dev/null
+[[ "$(grep -c 'dnat to 100.64.1.2' "${MOCK_NFT_DUMP}")" -eq 1 ]]
+[[ "$(grep -c 'dnat to 100.64.1.3' "${MOCK_NFT_DUMP}")" -eq 1 ]]
+[[ "$(grep -c 'snat to 100.64.0.10' "${MOCK_NFT_DUMP}")" -eq 2 ]]
+grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -j ACCEPT$' "${LOG_FILE}"
+
+: > "${LOG_FILE}"
+IOS_IP="100.64.1.2,100.64.1.3" "${SCRIPT}" remove >/dev/null
+grep -q '^nft delete table ip surge_reflect$' "${LOG_FILE}"
+grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24$' "${LOG_FILE}"
+echo "PASS 4: multi-device apply, dedup, and full remove work"
+
+# Test 5: Boot-time retry waits for tailscale ip -4 to become ready
 : > "${LOG_FILE}"
 export MOCK_TS_RETRY_FILE="${TMPDIR}/retry.cnt"
 echo "2" > "${MOCK_TS_RETRY_FILE}"
 IOS_IP="100.64.1.2" TAILSCALE_WAIT_SECS="4" "${SCRIPT}" >/dev/null
 rm -f "${MOCK_TS_RETRY_FILE}"
 unset MOCK_TS_RETRY_FILE
-echo "PASS 4: wait_for_host_ip retry succeeds after transient offline"
+echo "PASS 5: wait_for_host_ip retry succeeds after transient offline"
 
-# Test 5: Remove restores routes and cleans iptables + nft table
+# Test 6: Remove exits cleanly even when tailscaled is already stopped/offline
 : > "${LOG_FILE}"
-IOS_IP="100.64.1.2" "${SCRIPT}" remove >/dev/null
+MOCK_TS_OFFLINE="1" IOS_IP="100.64.1.2" "${SCRIPT}" remove >/dev/null 2>&1
 grep -q '^nft delete table ip surge_reflect$' "${LOG_FILE}"
-grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
-grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.0.0.0/24$' "${LOG_FILE}"
-echo "PASS 5: remove restores routes & cleans rules"
+if grep -q '^tailscale set ' "${LOG_FILE}"; then
+  echo "FAIL: remove called tailscale set while offline" >&2
+  exit 1
+fi
+echo "PASS 6: remove handles offline tailscaled gracefully"
 
-# Test 6: Status prints APPROVED/PENDING without leaking public Addrs
+# Test 7: Status parses quoted Environment="IOS_IP=...", masks public Addrs, warns on nft forward drop
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["10.7.0.1/32"],"Addrs":["203.0.113.99:41641"]}}'
+export MOCK_NFT_RULESET='table inet filter { chain forward { type filter hook forward priority 0; policy drop; } }'
 STATUS_OK="$("${SCRIPT}" status)"
-grep -q 'iPhone IP    : 100.64.9.9' <<< "${STATUS_OK}"
+grep -q 'iOS IP(s)    : 100.64.9.9,100.64.9.10' <<< "${STATUS_OK}"
 grep -q 'Reflector IP : 100.64.0.10' <<< "${STATUS_OK}"
 grep -q 'Route Status : APPROVED' <<< "${STATUS_OK}"
 grep -q 'UDP GRO Fwd  : on (eth0)' <<< "${STATUS_OK}"
+grep -q "WARNING: detected an nftables forward chain with 'policy drop'" <<< "${STATUS_OK}"
 if grep -q '203.0.113.99' <<< "${STATUS_OK}"; then
   echo "FAIL: status leaked public IP from Addrs!" >&2
   exit 1
 fi
+unset MOCK_NFT_RULESET
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null,"Addrs":["203.0.113.99:41641"]}}'
 STATUS_PENDING="$("${SCRIPT}" status)"
 grep -q 'Route Status : PENDING APPROVAL' <<< "${STATUS_PENDING}"
-echo "PASS 6: status masks public Addrs and reports route & GRO state"
+echo "PASS 7: status handles quoted unit env, masks Addrs, detects nft forward drop"
 
-# Test 7: install.sh full lifecycle (reject bad IP, fresh install, IP update stops old service first, uninstall)
+# Test 8: install.sh full lifecycle (reject bad IP, fresh multi-device install, safe update, uninstall)
 INST_DIR="${TMPDIR}/inst"
 export BIN_DST="${INST_DIR}/sbin/surge-reflect.sh"
 export SERVICE_DST="${INST_DIR}/systemd/surge-reflect.service"
 export SYSCTL_DST="${INST_DIR}/sysctl/99-surge-reflect.conf"
 export SERVICE_FILE="${SERVICE_DST}"
 
-if "${INSTALLER}" "100.08.1.2" >/dev/null 2>&1; then
-  echo "FAIL: install.sh accepted octal IP" >&2
-  exit 1
-fi
-if "${INSTALLER}" "10.7.0.1" >/dev/null 2>&1; then
-  echo "FAIL: install.sh accepted reflect IP 10.7.0.1" >&2
-  exit 1
-fi
+for bad_arg in "100.08.1.2" "10.7.0.1" "100.64.1.2,127.0.0.1"; do
+  if "${INSTALLER}" "${bad_arg}" >/dev/null 2>&1; then
+    echo "FAIL: install.sh accepted bad arg '${bad_arg}'" >&2
+    exit 1
+  fi
+done
 
 : > "${LOG_FILE}"
-"${INSTALLER}" "100.64.1.2" >/dev/null
-grep -q '^Environment=IOS_IP=100.64.1.2$' "${SERVICE_DST}"
+"${INSTALLER}" "100.64.1.2, 100.64.1.3, 100.64.1.2" >/dev/null
+grep -q '^Environment=IOS_IP=100.64.1.2,100.64.1.3$' "${SERVICE_DST}"
 grep -q '^systemctl daemon-reload$' "${LOG_FILE}"
 grep -q '^systemctl enable surge-reflect.service$' "${LOG_FILE}"
 grep -q '^systemctl restart surge-reflect.service$' "${LOG_FILE}"
 
-# Re-install with new IP while service is active: MUST stop old service first!
+# Re-install with new IP while service is active: MUST stop old service first
 : > "${LOG_FILE}"
 "${INSTALLER}" "100.64.2.9" >/dev/null
 grep -q '^systemctl stop surge-reflect.service$' "${LOG_FILE}"
@@ -208,6 +250,29 @@ touch "${SYSCTL_DST}"
 "${INSTALLER}" --uninstall >/dev/null
 grep -q '^systemctl disable --now surge-reflect.service$' "${LOG_FILE}"
 [[ ! -e "${SERVICE_DST}" && ! -e "${BIN_DST}" && ! -e "${SYSCTL_DST}" ]]
-echo "PASS 7: install.sh install, safe IP update, and --uninstall work"
+echo "PASS 8: install.sh multi-device, safe IP update, and --uninstall work"
+
+# Test 9: Static validation of sgmodule and systemd unit consistency
+grep -q '^#!arguments=policy:MyTailscale$' "${REPO_DIR}/surge-reflect.sgmodule"
+grep -q '^IP-CIDR,10.7.0.1/32,{{{policy}}},no-resolve$' "${REPO_DIR}/surge-reflect.sgmodule"
+grep -q '^ExecStart=/usr/local/sbin/surge-reflect.sh$' "${REPO_DIR}/surge-reflect.service"
+grep -q '^ExecStop=/usr/local/sbin/surge-reflect.sh remove$' "${REPO_DIR}/surge-reflect.service"
+echo "PASS 9: sgmodule and systemd unit static checks passed"
+
+# Test 10: Pure awk fallback works when python3 is absent from PATH
+NO_PY_BIN="${TMPDIR}/nopy"
+mkdir -p "${NO_PY_BIN}"
+for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool; do
+  tpath="$(command -v "${tool}" || true)"
+  [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${NO_PY_BIN}/${tool}"
+done
+: > "${LOG_FILE}"
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes": [
+  "192.168.50.0/24",
+  "10.7.0.1/32"
+]}'
+PATH="${NO_PY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q '^tailscale set --advertise-routes=192.168.50.0/24,10.7.0.1/32$' "${LOG_FILE}"
+echo "PASS 10: pure awk fallback preserves routes without python3"
 
 echo "ALL TESTS PASSED"

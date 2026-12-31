@@ -23,14 +23,16 @@ jobs:
       - name: Run isolated unit tests
         run: bash tests/test_surge_reflect.sh
 
-      - name: Verify README image references
+      - name: Verify README asset references
         run: |
-          python3 -c '
+          python3 - <<'PY'
           import os, re
-          md = open("README.md").read()
-          srcs = re.findall(r"src=\"(assets/[^\"]+)\"", md)
+          md = open("README.md", encoding="utf-8").read()
+          srcs = re.findall(r'src="(assets/[^"]+)"', md)
           assert srcs, "No asset images found in README.md"
           for s in srcs:
               assert os.path.isfile(s), f"Missing asset: {s}"
+          disk = sorted("assets/" + f for f in os.listdir("assets"))
+          assert sorted(srcs) == disk, f"Asset mismatch: {sorted(srcs)} vs {disk}"
           print(f"Verified {len(srcs)} README image references.")
-          '
+          PY

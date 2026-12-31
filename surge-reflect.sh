@@ -2,17 +2,19 @@
 # Surge loopback external reflector via Tailscale
 #
 # Reflects traffic destined for 10.7.0.1 (the loopback address used by
-# SideStore and similar tools) back to the iPhone, via an always-on
-# Linux host on the same tailnet. Replaces Surge [IP Rewrite] reflect
-# (removed in Surge iOS 6.2.0 / Mac 6.13.0) and LocalDevVPN.
+# SideStore and similar tools) back to one or more iOS devices, via an
+# always-on Linux host on the same tailnet. Replaces Surge [IP Rewrite]
+# reflect (removed in Surge iOS 6.2.0 / Mac 6.13.0) and LocalDevVPN.
 #
 # Usage:
-#   IOS_IP=100.x.x.x ./surge-reflect.sh          # install rules + advertise route
-#   IOS_IP=100.x.x.x ./surge-reflect.sh remove   # tear down rules + restore routes
-#   ./surge-reflect.sh status                    # read-only status & counters
+#   IOS_IP=100.x.x.x ./surge-reflect.sh                  # single device
+#   IOS_IP=100.x.x.1,100.x.x.2 ./surge-reflect.sh        # multiple devices
+#   IOS_IP=100.x.x.x ./surge-reflect.sh remove           # tear down + restore routes
+#   ./surge-reflect.sh status                            # read-only status & counters
 #
-# IOS_IP is the iPhone's Tailscale IP (Surge's embedded Tailscale policy).
-# Run apply/remove as root (systemd unit does). Requires: tailscale, nftables.
+# IOS_IP is one or more comma-separated iOS Tailscale IPv4 addresses
+# (Surge's embedded Tailscale policy). Run apply/remove as root.
+# Requires: tailscale, nftables.
 set -euo pipefail
 
 REFLECT_IP="10.7.0.1"
@@ -49,6 +51,40 @@ validate_ios_ip() {
   return 0
 }
 
+# Parse comma-separated IOS_IP into validated, deduplicated lines.
+parse_ios_ips() {
+  local raw="$1"
+  local item trimmed existing
+  local -a parsed=()
+  local -a result=()
+  local dup=0
+
+  [[ -n "${raw}" && "${raw}" != *, && "${raw}" != ,* && "${raw}" != *,,* ]] || return 1
+  IFS=',' read -r -a parsed <<< "${raw}"
+  for item in "${parsed[@]}"; do
+    trimmed="${item#"${item%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    if ! validate_ios_ip "${trimmed}"; then
+      return 1
+    fi
+    dup=0
+    if (( ${#result[@]} > 0 )); then
+      for existing in "${result[@]}"; do
+        if [[ "${existing}" == "${trimmed}" ]]; then
+          dup=1
+          break
+        fi
+      done
+    fi
+    if (( dup == 0 )); then
+      result+=("${trimmed}")
+    fi
+  done
+
+  (( ${#result[@]} > 0 )) || return 1
+  printf '%s\n' "${result[@]}"
+}
+
 require_cmd() {
   local cmd="$1"
   if ! command -v "${cmd}" >/dev/null 2>&1; then
@@ -64,8 +100,7 @@ require_root() {
   fi
 }
 
-# Read currently approved PrimaryRoutes from tailscale JSON.
-# Optional arg 1: route to exclude (e.g. 10.7.0.1/32).
+# Read currently approved PrimaryRoutes from tailscale status JSON.
 read_primary_routes() {
   local exclude="${1:-}"
   local json
@@ -91,6 +126,37 @@ for r in routes:
   fi
 }
 
+# Read currently advertised routes from local Tailscale prefs so pending or
+# HA routes are never dropped. Falls back to PrimaryRoutes if debug prefs
+# is unavailable.
+read_advertised_routes() {
+  local exclude="${1:-}"
+  local prefs_json=""
+  prefs_json="$(tailscale debug prefs 2>/dev/null || true)"
+  if [[ -n "${prefs_json}" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      printf '%s\n' "${prefs_json}" | python3 -c '
+import json, sys
+exclude = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+routes = data.get("AdvertiseRoutes") or []
+for r in routes:
+    if isinstance(r, str) and r and r != exclude:
+        print(r)
+' "${exclude}" && return 0
+    else
+      printf '%s\n' "${prefs_json}" \
+        | awk '/"AdvertiseRoutes": \[/{f=1;next} f&&/\]/{f=0} f{gsub(/[" ,]/,""); if(length($0)) print}' \
+        | { if [[ -n "${exclude}" ]]; then grep -vx "${exclude}" || true; else cat; fi; }
+      return 0
+    fi
+  fi
+  read_primary_routes "${exclude}"
+}
+
 join_routes() {
   local out="" r
   for r in "$@"; do
@@ -101,12 +167,14 @@ join_routes() {
 }
 
 detect_ios_ip() {
+  local raw=""
   if [[ -n "${IOS_IP:-}" ]]; then
     printf '%s\n' "${IOS_IP}"
     return 0
   fi
   if [[ -r "${SERVICE_FILE}" ]]; then
-    awk -F= '/^Environment=IOS_IP=/{print $3; exit}' "${SERVICE_FILE}" || true
+    raw="$(awk '/^Environment=/{sub(/^Environment=/,""); gsub(/^"|"$/,""); if(sub(/^IOS_IP=/,"")){print; exit}}' "${SERVICE_FILE}" || true)"
+    printf '%s\n' "${raw}"
   fi
 }
 
@@ -170,7 +238,7 @@ show_status() {
 
   echo "=== Surge Tailscale Reflector Status ==="
   echo "Reflector IP : ${host_ip:-<offline>}"
-  echo "iPhone IP    : ${ios_ip_val:-<unset>}"
+  echo "iOS IP(s)    : ${ios_ip_val:-<unset>}"
   echo "Reflect IP   : ${REFLECT_IP}/32"
   echo "Route Status : ${route_label}"
   echo "IPv4 Forward : ${ip_fwd}"
@@ -183,6 +251,9 @@ show_status() {
   fi
   echo "--- nftables table ip ${NFT_TABLE} ---"
   nft list table ip "${NFT_TABLE}" 2>/dev/null || echo "(table not loaded)"
+  if nft list ruleset 2>/dev/null | grep -Eq 'hook forward .*policy drop'; then
+    echo "WARNING: detected an nftables forward chain with 'policy drop' (check firewalld/ufw/nftables.conf if return traffic stalls)."
+  fi
   if command -v iptables >/dev/null 2>&1; then
     echo "--- iptables FORWARD policy ---"
     iptables -S FORWARD 2>/dev/null | head -n 5 || true
@@ -197,17 +268,18 @@ if [[ "${MODE}" == "status" ]]; then
 fi
 
 if [[ "${MODE}" != "apply" && "${MODE}" != "remove" ]]; then
-  echo "Usage: IOS_IP=100.x.x.x $0 [apply|remove|status]" >&2
+  echo "Usage: IOS_IP=100.x.x.x[,100.x.x.y] $0 [apply|remove|status]" >&2
   exit 1
 fi
 
 require_root "${MODE}"
 
-IOS_IP="${IOS_IP:?set IOS_IP to the iPhone Tailscale IP, e.g. IOS_IP=100.64.1.2}"
-if ! validate_ios_ip "${IOS_IP}"; then
-  echo "Invalid IOS_IP: '${IOS_IP}' (expected a valid non-loopback IPv4 like 100.64.1.2)" >&2
+IOS_IP="${IOS_IP:?set IOS_IP to the iOS Tailscale IP(s), e.g. IOS_IP=100.64.1.2}"
+PARSED_IOS_IPS="$(parse_ios_ips "${IOS_IP}")" || {
+  echo "Invalid IOS_IP: '${IOS_IP}' (expected valid non-loopback IPv4 address(es), comma-separated)" >&2
   exit 1
-fi
+}
+mapfile -t IOS_IPS <<< "${PARSED_IOS_IPS}"
 
 require_cmd tailscale
 require_cmd nft
@@ -215,17 +287,23 @@ require_cmd nft
 if [[ "${MODE}" == "remove" ]]; then
   nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
   if command -v iptables >/dev/null 2>&1; then
-    while iptables -C FORWARD -i tailscale0 -o tailscale0 -s "${IOS_IP}" -d "${IOS_IP}" -j ACCEPT 2>/dev/null; do
-      iptables -D FORWARD -i tailscale0 -o tailscale0 -s "${IOS_IP}" -d "${IOS_IP}" -j ACCEPT 2>/dev/null || break
+    for ip in "${IOS_IPS[@]}"; do
+      while iptables -C FORWARD -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
+        iptables -D FORWARD -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
+      done
     done
   fi
-  mapfile -t base < <(read_primary_routes "${REFLECT_IP}/32")
-  if (( ${#base[@]} > 0 )); then
-    tailscale set --advertise-routes="$(join_routes "${base[@]}")"
+  if [[ -n "$(tailscale ip -4 2>/dev/null | head -n 1 || true)" ]]; then
+    mapfile -t base < <(read_advertised_routes "${REFLECT_IP}/32")
+    if (( ${#base[@]} > 0 )); then
+      tailscale set --advertise-routes="$(join_routes "${base[@]}")"
+    else
+      tailscale set --advertise-routes=""
+    fi
+    echo "Removed ${NFT_TABLE} rules and ${REFLECT_IP}/32 advertisement."
   else
-    tailscale set --advertise-routes=""
+    echo "Removed ${NFT_TABLE} rules (tailscaled offline; skipped route update)." >&2
   fi
-  echo "Removed ${NFT_TABLE} rules and ${REFLECT_IP}/32 advertisement."
   exit 0
 fi
 
@@ -242,36 +320,44 @@ sysctl -w net.ipv4.ip_forward=1 >/dev/null
 # 2. Optional UDP GRO forwarding acceleration (best-effort, non-fatal)
 apply_udp_gro
 
-# 3. Advertise 10.7.0.1/32 alongside whatever is already approved.
+# 3. Advertise 10.7.0.1/32 alongside existing advertised routes.
 #    Approve it afterwards in the Tailscale admin console.
-mapfile -t base < <(read_primary_routes "${REFLECT_IP}/32")
+mapfile -t base < <(read_advertised_routes "${REFLECT_IP}/32")
 if (( ${#base[@]} > 0 )); then
   tailscale set --advertise-routes="$(join_routes "${base[@]}" "${REFLECT_IP}/32")"
 else
   tailscale set --advertise-routes="${REFLECT_IP}/32"
 fi
 
-# 4. Independent nftables table: only this phone's traffic to 10.7.0.1.
-#    DNAT rewrites destination to the phone itself; SNAT makes the
+# 4. Independent nftables table: match only configured iOS device IP(s).
+#    DNAT rewrites destination to the originating device; SNAT makes the
 #    return path symmetric through this host.
 nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
-nft -f - <<EOF
-table ip ${NFT_TABLE} {
-    chain prerouting {
-        type nat hook prerouting priority dstnat - 10; policy accept;
-        iifname "tailscale0" ip saddr ${IOS_IP} ip daddr ${REFLECT_IP} counter dnat to ${IOS_IP}
-    }
-    chain postrouting {
-        type nat hook postrouting priority srcnat - 10; policy accept;
-        oifname "tailscale0" ip saddr ${IOS_IP} ip daddr ${IOS_IP} counter snat to ${HOST_IP}
-    }
-}
-EOF
+{
+  printf 'table ip %s {\n' "${NFT_TABLE}"
+  printf '    chain prerouting {\n'
+  printf '        type nat hook prerouting priority dstnat - 10; policy accept;\n'
+  for ip in "${IOS_IPS[@]}"; do
+    printf '        iifname "tailscale0" ip saddr %s ip daddr %s counter dnat to %s\n' \
+      "${ip}" "${REFLECT_IP}" "${ip}"
+  done
+  printf '    }\n'
+  printf '    chain postrouting {\n'
+  printf '        type nat hook postrouting priority srcnat - 10; policy accept;\n'
+  for ip in "${IOS_IPS[@]}"; do
+    printf '        oifname "tailscale0" ip saddr %s ip daddr %s counter snat to %s\n' \
+      "${ip}" "${ip}" "${HOST_IP}"
+  done
+  printf '    }\n'
+  printf '}\n'
+} | nft -f -
 
-# 5. Docker sets FORWARD policy DROP; allow the hairpin through.
+# 5. Docker sets FORWARD policy DROP; allow the hairpin through for each device.
 if command -v iptables >/dev/null 2>&1 && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
-  iptables -C FORWARD -i tailscale0 -o tailscale0 -s "${IOS_IP}" -d "${IOS_IP}" -j ACCEPT 2>/dev/null \
-    || iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s "${IOS_IP}" -d "${IOS_IP}" -j ACCEPT
+  for ip in "${IOS_IPS[@]}"; do
+    iptables -C FORWARD -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
+      || iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT
+  done
 fi
 
 nft list table ip "${NFT_TABLE}"
