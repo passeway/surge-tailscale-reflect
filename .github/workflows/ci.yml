@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell syntax
+        run: |
+          bash -n surge-reflect.sh
+          bash -n install.sh
+          bash -n tests/test_surge_reflect.sh
+
+      - name: Run ShellCheck
+        run: shellcheck surge-reflect.sh install.sh tests/test_surge_reflect.sh
+
+      - name: Run isolated unit tests
+        run: bash tests/test_surge_reflect.sh
+
+      - name: Verify README image references
+        run: |
+          python3 -c '
+          import os, re
+          md = open("README.md").read()
+          srcs = re.findall(r"src=\"(assets/[^\"]+)\"", md)
+          assert srcs, "No asset images found in README.md"
+          for s in srcs:
+              assert os.path.isfile(s), f"Missing asset: {s}"
+          print(f"Verified {len(srcs)} README image references.")
+          '

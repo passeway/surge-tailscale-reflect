@@ -40,9 +40,9 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 
 1. **Reflector host**:
    - Copy `surge-reflect.sh`, `surge-reflect.service`, and `install.sh` to the Linux reflector host.
-   - Run `sudo ./install.sh <IOS_IP>` (or edit `Environment=IOS_IP=...` in `surge-reflect.service` and run `sudo ./install.sh`).
+   - Run `sudo ./install.sh <IOS_IP>` (or edit `Environment=IOS_IP=...` in `surge-reflect.service` and run `sudo ./install.sh`). Re-running `install.sh` with a new IP stops the previous service first so stale rules are cleaned cleanly.
    - Warn the user: `surge-reflect.sh` preserves routes currently in `PrimaryRoutes` (already approved). Any previously advertised but still-unapproved routes will be dropped unless approved first.
-   - The script persists `net.ipv4.ip_forward = 1`, advertises `10.7.0.1/32`, loads an independent nft table `ip surge_reflect` restricted strictly to `IOS_IP`, and inserts an `iptables` hairpin `ACCEPT` rule if Docker set `FORWARD` to `DROP`.
+   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot, enables best-effort `ethtool` UDP GRO forwarding, advertises `10.7.0.1/32`, loads an independent nft table `ip surge_reflect` restricted strictly to `IOS_IP`, and inserts an `iptables` hairpin `ACCEPT` rule if Docker set `FORWARD` to `DROP`.
 2. **Tailscale admin console**:
    - User approves `10.7.0.1/32` under Machines -> reflector host -> subnet routes.
    - Verify with `sudo /usr/local/sbin/surge-reflect.sh status` that `PrimaryRoutes` includes `10.7.0.1/32` before proceeding.
@@ -55,7 +55,7 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
      - Note to user: setting `peer-passthrough-ports` replaces Surge's defaults (TCP 5900 / UDP 5900-5909 for Apple Screen Sharing). If they use Screen Sharing, include `5900-5909, 49152-65535`.
      - Never include Surge's own local service ports (such as HTTP API `6171`), and flag that `49152-65535` bypasses Surge's rule engine for tailnet peer traffic on those ephemeral ports (needed for SideStore lockdownd `62078` and dynamic RSD ports).
    - **`[General]` and `[Rule]`** (choose one):
-     - **Module approach (recommended)**: give the user `surge-reflect.sgmodule` with `MyTailscale` replaced by their actual `[Proxy]` Tailscale policy name (Surge modules can only reference policies already defined in the main profile). It sets `ipv6-vif = off` (flag that this is global), `tun-included-routes = %INSERT% 10.7.0.1/32`, and prepends `IP-CIDR,10.7.0.1/32,<policy-name>,no-resolve`.
+     - **Module approach (recommended)**: use `surge-reflect.sgmodule` (`#!arguments=policy:MyTailscale` parameter table) and set `policy` to the user's actual `[Proxy]` Tailscale policy name (Surge modules can only reference policies already defined in the main profile). It sets `ipv6-vif = off` (flag that this is global), `tun-included-routes = %INSERT% 10.7.0.1/32`, and prepends `IP-CIDR,10.7.0.1/32,{{{policy}}},no-resolve`.
      - **Direct profile approach**: set `ipv6-vif = off`, merge `10.7.0.1/32` into `tun-included-routes`, and place `IP-CIDR,10.7.0.1/32,<policy-name>,no-resolve` near the top of `[Rule]`.
    - **Performance tip (`underlying-proxy`)**: if the reflector host is overseas/high-latency or direct connection suffers packet loss or IPv4/IPv6 flapping, suggest setting `underlying-proxy = <low-latency UDP-capable proxy in the same region>` on the Tailscale `[Proxy]` policy (or enabling `ethtool -K <nic> rx-udp-gro-forwarding on rx-gro-list off` on the Linux reflector).
    - If Surge MCP is connected, run a rule-match check for `10.7.0.1` to verify it resolves to the Tailscale policy.
@@ -85,12 +85,10 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 ## Rollback
 
 ```bash
-sudo systemctl disable --now surge-reflect.service
-sudo rm -f /etc/systemd/system/surge-reflect.service \
-  /usr/local/sbin/surge-reflect.sh \
-  /etc/sysctl.d/99-surge-reflect.conf
-sudo systemctl daemon-reload
+sudo ./install.sh --uninstall
 ```
+
+(Or manually run `systemctl disable --now surge-reflect.service`, remove `/etc/systemd/system/surge-reflect.service`, `/usr/local/sbin/surge-reflect.sh`, `/etc/sysctl.d/99-surge-reflect.conf`, and run `systemctl daemon-reload`.)
 
 `ExecStop` automatically removes the `ip surge_reflect` nft table, cleans up the hairpin `iptables` rule if added, and restores previous approved advertised routes. Then disable `surge-reflect.sgmodule` (or revert the main profile edits) and revoke the `10.7.0.1/32` approval in the Tailscale admin console.
 

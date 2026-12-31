@@ -45,9 +45,12 @@ sudo ./install.sh
 
 脚本会自动完成以下工作：
 - 开启并持久化 `net.ipv4.ip_forward = 1`（写入 `/etc/sysctl.d/99-surge-reflect.conf`）；
+- 自动尝试为默认网卡开启 Tailscale 推荐的 UDP GRO 转发加速（`rx-udp-gro-forwarding on`，网卡不支持时静默跳过，可通过 `ENABLE_UDP_GRO=0` 关闭）；
+- 开机自启时自动等待 `tailscaled` 就绪拿到 IPv4（默认最多 15 秒），避免开机竞态失败；
 - 读取主机已批准的 `PrimaryRoutes`，在其基础上拼接并通告 `10.7.0.1/32`（**注意**：若主机此前有「已通告但未批准」的路由，请先到后台批准后再运行，否则会被清理）；
 - 创建独立 nftables 表 `ip surge_reflect`，仅匹配指定 `IOS_IP` 发往 `10.7.0.1` 的流量；
-- 若检测到 Docker 将 `iptables` 的 `FORWARD` 策略设为 `DROP`，自动插入一条 `tailscale0` hairpin 放行规则。
+- 若检测到 Docker 将 `iptables` 的 `FORWARD` 策略设为 `DROP`，自动插入一条 `tailscale0` hairpin 放行规则；
+- **支持重复执行无残留更新**：更换 iPhone IP 时直接重跑 `sudo ./install.sh <新IP>`，脚本会先停止旧服务清理旧规则，再原子更新并重启生效。
 
 ### 2. Tailscale 后台批准子网路由
 
@@ -59,7 +62,7 @@ sudo ./install.sh
 sudo /usr/local/sbin/surge-reflect.sh status
 ```
 
-确认输出中的 `PrimaryRoutes` 已包含 `"10.7.0.1/32"`。
+确认输出中的 `Route Status` 显示 `APPROVED`（`status` 输出已脱敏，不会打印主机公网地址）。
 
 ### 3. Surge 配置
 
@@ -98,12 +101,12 @@ tun-included-routes = 10.7.0.1/32
 IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve
 ```
 
-#### 方式 B：使用附带的 Surge 模块（推荐，方便一键开关）
+#### 方式 B：使用附带的 Surge 参数化模块（推荐，支持一键导入与开关）
 
-直接导入仓库中的 `surge-reflect.sgmodule`，将其中的 `MyTailscale` 改为你主配置中实际的 Tailscale 策略名并启用即可。模块会自动：
+直接导入仓库中的 `surge-reflect.sgmodule`（支持 `#!arguments` 参数表），在 Surge 模块参数里将 `policy` 改为你主配置 `[Proxy]` 中实际的 Tailscale 策略名并启用即可。模块会自动：
 - 设置 `ipv6-vif = off`；
 - 通过 `tun-included-routes = %INSERT% 10.7.0.1/32` 合并插入路由而不覆盖你原有的 `tun-included-routes`；
-- 在 `[Rule]` 最前方插入 `IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve`。
+- 在 `[Rule]` 最前方插入 `IP-CIDR,10.7.0.1/32,{{{policy}}},no-resolve`。
 
 > **注意**：`ipv6-vif = off` 是全局关闭 Surge VIF 的 IPv6，若日常有 IPv6 场景出现异常，请先怀疑该项或临时停用模块。此外，即使 `tun-excluded-routes` 中包含 `10.0.0.0/8`，`tun-included-routes` 的 `/32` 路由更精确，会优先生效；若使用 `.sgmodule` 模块，其中的策略名必须与主配置 `[Proxy]` 中已定义的策略名完全一致。
 
@@ -126,12 +129,12 @@ MyTailscale = tailscale, section-name = my-ts, underlying-proxy = 你的同区�
   <img src="assets/surge-underlying-proxy.jpg" alt="Surge 设置 Tailscale 前置代理（跳板代理）" width="260" />
 </p>
 
-- **技巧 2：优先就近部署 + 开启网卡 UDP GRO 转发加速**
+- **技巧 2：优先就近部署 + 网卡 UDP GRO 转发加速**
   - 若家里有常开的 NAS / 软路由，或手头有国内低延迟 VPS，将其作为反射主机延迟可压至数毫秒至数十毫秒。
-  - 在 Linux 反射主机上可开启 Tailscale 官方推荐的 UDP GRO 转发优化（以默认网卡为例）：
+  - `surge-reflect.sh` 启动时已默认自动开启网卡 UDP GRO 转发加速（需已装 `ethtool`），也可手动执行验证：
 
 ```bash
-NETDEV=$(ip -o route get 1.1.1.1 | grep -oP 'dev \K\S+')
+NETDEV=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
 sudo ethtool -K "$NETDEV" rx-udp-gro-forwarding on rx-gro-list off
 ```
 
@@ -206,7 +209,13 @@ sudo nft list table ip surge_reflect
 
 ## 回滚
 
-反射主机一键清理：
+反射主机一键卸载：
+
+```bash
+sudo ./install.sh --uninstall
+```
+
+或手动清理：
 
 ```bash
 sudo systemctl disable --now surge-reflect.service
