@@ -90,6 +90,8 @@ cat > "${MOCK_BIN}/ip" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == "-o" && "$2" == "route" ]]; then
   echo "1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2 uid 0"
+elif [[ "$1" == "-o" && "$2" == "-4" && "$3" == "addr" ]]; then
+  echo "4: ${MOCK_TS_IFACE_NAME:-tailscale0}    inet 100.64.0.10/32 scope global ${MOCK_TS_IFACE_NAME:-tailscale0}"
 fi
 EOF
 
@@ -129,7 +131,7 @@ export SKIP_ROOT_CHECK="1"
 export TAILSCALE_WAIT_SECS="3"
 
 # Test 1: Reject invalid, octal/leading-zero, loopback, reflect-self, empty list items, and injection IPs
-for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127.0.0.1" "0.0.0.0" "100.64.1.2; id" "100.64.1.2," ",100.64.1.2" "100.64.1.2,10.7.0.1" ""; do
+for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127.0.0.1" "0.0.0.0" "100.64.1.2; id" "100.64.1.2," ",100.64.1.2" "100.64.1.2,,100.64.1.3" "100.64.1.2,10.7.0.1" ""; do
   if IOS_IP="${bad_ip}" "${SCRIPT}" >/dev/null 2>&1; then
     echo "FAIL: surge-reflect.sh accepted bad IP '${bad_ip}'" >&2
     exit 1
@@ -137,27 +139,29 @@ for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127
 done
 echo "PASS 1: bad/octal/loopback/injection IOS_IP rejected"
 
-# Test 2: Apply with null PrimaryRoutes + fallback (debug prefs unavailable) + Docker FORWARD DROP + UDP GRO
+# Test 2: Apply with null PrimaryRoutes + atomic nft transaction + Docker FORWARD DROP + UDP GRO
 : > "${LOG_FILE}"
 : > "${MOCK_IPT_STORE}"
 unset MOCK_TS_PREFS_JSON || true
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null,"Addrs":["203.0.113.99:41641"]}}'
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=10.7.0.1/32$' "${LOG_FILE}"
+grep -q '^add table ip surge_reflect$' "${MOCK_NFT_DUMP}"
+grep -q '^flush table ip surge_reflect$' "${MOCK_NFT_DUMP}"
 grep -q 'iifname "tailscale0" ip saddr 100.64.1.2 ip daddr 10.7.0.1 counter dnat to 100.64.1.2' "${MOCK_NFT_DUMP}"
 grep -q 'oifname "tailscale0" ip saddr 100.64.1.2 ip daddr 100.64.1.2 counter snat to 100.64.0.10' "${MOCK_NFT_DUMP}"
 grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
 grep -q '^ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off$' "${LOG_FILE}"
 grep -q '^net.ipv4.ip_forward = 1$' "${SYSCTL_OUT}"
-echo "PASS 2: single-device apply + PrimaryRoutes fallback + Docker FORWARD DROP + UDP GRO"
+echo "PASS 2: single-device atomic apply + PrimaryRoutes fallback + Docker FORWARD DROP + UDP GRO"
 
-# Test 3: Preserve pending/HA routes via tailscale debug prefs (AdvertiseRoutes)
+# Test 3: Preserve pending/HA routes via debug prefs AND strip Exit Node default routes (0.0.0.0/0, ::/0)
 : > "${LOG_FILE}"
-export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":["192.168.1.0/24","10.10.0.0/24","10.7.0.1/32"]}'
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":["0.0.0.0/0","::/0","192.168.1.0/24","10.10.0.0/24","10.7.0.1/32"]}'
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"],"Addrs":["203.0.113.99:41641"]}}'
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24,10.7.0.1/32$' "${LOG_FILE}"
-echo "PASS 3: pending & HA routes preserved via tailscale debug prefs"
+echo "PASS 3: pending & HA routes preserved while Exit Node 0.0.0.0/0 and ::/0 filtered"
 
 # Test 4: Multi-device support (comma-separated, whitespace trimmed, deduplicated) + full remove
 : > "${LOG_FILE}"
@@ -200,6 +204,7 @@ echo "PASS 6: remove handles offline tailscaled gracefully"
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["10.7.0.1/32"],"Addrs":["203.0.113.99:41641"]}}'
 export MOCK_NFT_RULESET='table inet filter { chain forward { type filter hook forward priority 0; policy drop; } }'
 STATUS_OK="$("${SCRIPT}" status)"
+grep -q 'TS Interface : tailscale0' <<< "${STATUS_OK}"
 grep -q 'iOS IP(s)    : 100.64.9.9,100.64.9.10' <<< "${STATUS_OK}"
 grep -q 'Reflector IP : 100.64.0.10' <<< "${STATUS_OK}"
 grep -q 'Route Status : APPROVED' <<< "${STATUS_OK}"
@@ -222,7 +227,7 @@ export SERVICE_DST="${INST_DIR}/systemd/surge-reflect.service"
 export SYSCTL_DST="${INST_DIR}/sysctl/99-surge-reflect.conf"
 export SERVICE_FILE="${SERVICE_DST}"
 
-for bad_arg in "100.08.1.2" "10.7.0.1" "100.64.1.2,127.0.0.1"; do
+for bad_arg in "100.08.1.2" "10.7.0.1" "100.64.1.2,127.0.0.1" "100.64.1.2,"; do
   if "${INSTALLER}" "${bad_arg}" >/dev/null 2>&1; then
     echo "FAIL: install.sh accepted bad arg '${bad_arg}'" >&2
     exit 1
@@ -255,11 +260,13 @@ echo "PASS 8: install.sh multi-device, safe IP update, and --uninstall work"
 # Test 9: Static validation of sgmodule and systemd unit consistency
 grep -q '^#!arguments=policy:MyTailscale$' "${REPO_DIR}/surge-reflect.sgmodule"
 grep -q '^IP-CIDR,10.7.0.1/32,{{{policy}}},no-resolve$' "${REPO_DIR}/surge-reflect.sgmodule"
+grep -q '^After=network-online.target tailscaled.service' "${REPO_DIR}/surge-reflect.service"
+grep -q '^Wants=network-online.target tailscaled.service$' "${REPO_DIR}/surge-reflect.service"
 grep -q '^ExecStart=/usr/local/sbin/surge-reflect.sh$' "${REPO_DIR}/surge-reflect.service"
 grep -q '^ExecStop=/usr/local/sbin/surge-reflect.sh remove$' "${REPO_DIR}/surge-reflect.service"
 echo "PASS 9: sgmodule and systemd unit static checks passed"
 
-# Test 10: Pure awk fallback works when python3 is absent from PATH
+# Test 10: Pure awk fallback handles compact empty "[]", single-line arrays, and Exit Node filtering
 NO_PY_BIN="${TMPDIR}/nopy"
 mkdir -p "${NO_PY_BIN}"
 for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool; do
@@ -267,12 +274,26 @@ for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethto
   [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${NO_PY_BIN}/${tool}"
 done
 : > "${LOG_FILE}"
-export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes": [
-  "192.168.50.0/24",
-  "10.7.0.1/32"
-]}'
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes": [], "OtherList": ["should-not-leak"]}'
+PATH="${NO_PY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q '^tailscale set --advertise-routes=10.7.0.1/32$' "${LOG_FILE}"
+
+: > "${LOG_FILE}"
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes": ["0.0.0.0/0", "::/0", "192.168.50.0/24", "10.7.0.1/32"], "OtherList": ["should-not-leak"]}'
 PATH="${NO_PY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.50.0/24,10.7.0.1/32$' "${LOG_FILE}"
-echo "PASS 10: pure awk fallback preserves routes without python3"
+echo "PASS 10: pure awk fallback handles compact empty/single-line JSON & Exit Node filtering"
+
+# Test 11: Dynamic Tailscale interface detection + invalid TS_IFACE rejection
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+MOCK_TS_IFACE_NAME="ts0" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q 'iifname "ts0" ip saddr 100.64.1.2 ip daddr 10.7.0.1 counter dnat to 100.64.1.2' "${MOCK_NFT_DUMP}"
+grep -q '^iptables -I FORWARD 1 -i ts0 -o ts0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+if TS_IFACE="ts0; id" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+  echo "FAIL: accepted invalid TS_IFACE" >&2
+  exit 1
+fi
+echo "PASS 11: dynamic TS_IFACE detection and injection rejection work"
 
 echo "ALL TESTS PASSED"

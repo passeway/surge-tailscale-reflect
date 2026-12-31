@@ -51,6 +51,11 @@ validate_ios_ip() {
   return 0
 }
 
+validate_iface() {
+  local iface="$1"
+  [[ -n "${iface}" && "${iface}" =~ ^[a-zA-Z0-9_.-]+$ ]]
+}
+
 # Parse comma-separated IOS_IP into validated, deduplicated lines.
 parse_ios_ips() {
   local raw="$1"
@@ -100,59 +105,108 @@ require_root() {
   fi
 }
 
+# Extract string items from a JSON array field (top-level or under "Self").
+# Handles compact single-line arrays (including "[]") and pretty-printed arrays.
+# Always excludes exit-node default routes (0.0.0.0/0, ::/0) when requested.
+extract_routes_json() {
+  local json="$1"
+  local field="$2"
+  local scope="$3"          # "top" or "self"
+  local exclude="${4:-}"
+  local filter_defaults="${5:-0}"
+
+  [[ -n "${json}" ]] || return 0
+
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "${json}" | python3 -c '
+import json, sys
+field, scope, exclude, filter_def = sys.argv[1:5]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+obj = (data.get("Self") or {}) if scope == "self" else data
+routes = obj.get(field) or []
+skip = {"0.0.0.0/0", "::/0"} if filter_def == "1" else set()
+for r in routes:
+    if isinstance(r, str) and r and r != exclude and r not in skip:
+        print(r)
+' "${field}" "${scope}" "${exclude}" "${filter_defaults}"
+    return $?
+  fi
+
+  if command -v jq >/dev/null 2>&1; then
+    local jq_expr
+    if [[ "${scope}" == "self" ]]; then
+      jq_expr="(.Self.${field} // [])[]"
+    else
+      jq_expr="(.${field} // [])[]"
+    fi
+    printf '%s\n' "${json}" | jq -r "${jq_expr}" 2>/dev/null \
+      | awk -v ex="${exclude}" -v fd="${filter_defaults}" '
+          NF && $0 != ex && (fd != "1" || ($0 != "0.0.0.0/0" && $0 != "::/0")) { print }
+        '
+    return 0
+  fi
+
+  # Pure awk fallback: safely handles single-line "[]", single-line ["a","b"], and multiline arrays.
+  printf '%s\n' "${json}" | awk -v key="\"${field}\"" -v ex="${exclude}" -v fd="${filter_defaults}" '
+    function emit(val) {
+      gsub(/^[ \t"]+|[ \t",]+$/, "", val)
+      if (val != "" && val != ex && (fd != "1" || (val != "0.0.0.0/0" && val != "::/0"))) {
+        print val
+      }
+    }
+    !in_arr {
+      pos = index($0, key)
+      if (pos > 0) {
+        rest = substr($0, pos + length(key))
+        if (rest ~ /^[ \t]*:[ \t]*\[/) {
+          sub(/^[ \t]*:[ \t]*\[/, "", rest)
+          close_pos = index(rest, "]")
+          if (close_pos > 0) {
+            content = substr(rest, 1, close_pos - 1)
+            n = split(content, parts, ",")
+            for (i = 1; i <= n; i++) emit(parts[i])
+            next
+          }
+          in_arr = 1
+          if (rest != "") emit(rest)
+          next
+        }
+      }
+    }
+    in_arr {
+      close_pos = index($0, "]")
+      if (close_pos > 0) {
+        content = substr($0, 1, close_pos - 1)
+        if (content != "") emit(content)
+        in_arr = 0
+        next
+      }
+      emit($0)
+    }
+  '
+}
+
 # Read currently approved PrimaryRoutes from tailscale status JSON.
 read_primary_routes() {
   local exclude="${1:-}"
   local json
   json="$(tailscale status --self --json 2>/dev/null || true)"
   [[ -n "${json}" ]] || return 0
-  if command -v python3 >/dev/null 2>&1; then
-    printf '%s\n' "${json}" | python3 -c '
-import json, sys
-exclude = sys.argv[1]
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-routes = (data.get("Self") or {}).get("PrimaryRoutes") or []
-for r in routes:
-    if isinstance(r, str) and r and r != exclude:
-        print(r)
-' "${exclude}"
-  else
-    printf '%s\n' "${json}" \
-      | awk '/"PrimaryRoutes": \[/{f=1;next} f&&/\]/{f=0} f{gsub(/[" ,]/,""); if(length($0)) print}' \
-      | { if [[ -n "${exclude}" ]]; then grep -vx "${exclude}" || true; else cat; fi; }
-  fi
+  extract_routes_json "${json}" "PrimaryRoutes" "self" "${exclude}" "1" || true
 }
 
-# Read currently advertised routes from local Tailscale prefs so pending or
-# HA routes are never dropped. Falls back to PrimaryRoutes if debug prefs
-# is unavailable.
+# Read currently advertised subnet routes from local Tailscale prefs so
+# pending or HA routes are never dropped, while excluding exit-node default
+# routes (0.0.0.0/0, ::/0) which `tailscale set --advertise-routes` rejects.
 read_advertised_routes() {
   local exclude="${1:-}"
   local prefs_json=""
   prefs_json="$(tailscale debug prefs 2>/dev/null || true)"
   if [[ -n "${prefs_json}" ]]; then
-    if command -v python3 >/dev/null 2>&1; then
-      printf '%s\n' "${prefs_json}" | python3 -c '
-import json, sys
-exclude = sys.argv[1]
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-routes = data.get("AdvertiseRoutes") or []
-for r in routes:
-    if isinstance(r, str) and r and r != exclude:
-        print(r)
-' "${exclude}" && return 0
-    else
-      printf '%s\n' "${prefs_json}" \
-        | awk '/"AdvertiseRoutes": \[/{f=1;next} f&&/\]/{f=0} f{gsub(/[" ,]/,""); if(length($0)) print}' \
-        | { if [[ -n "${exclude}" ]]; then grep -vx "${exclude}" || true; else cat; fi; }
-      return 0
-    fi
+    extract_routes_json "${prefs_json}" "AdvertiseRoutes" "top" "${exclude}" "1" && return 0
   fi
   read_primary_routes "${exclude}"
 }
@@ -176,6 +230,27 @@ detect_ios_ip() {
     raw="$(awk '/^Environment=/{sub(/^Environment=/,""); gsub(/^"|"$/,""); if(sub(/^IOS_IP=/,"")){print; exit}}' "${SERVICE_FILE}" || true)"
     printf '%s\n' "${raw}"
   fi
+}
+
+detect_ts_iface() {
+  local host_ip="${1:-}"
+  local detected=""
+  if [[ -n "${TS_IFACE:-}" ]]; then
+    if validate_iface "${TS_IFACE}"; then
+      printf '%s\n' "${TS_IFACE}"
+      return 0
+    fi
+    echo "Invalid TS_IFACE: '${TS_IFACE}'" >&2
+    exit 1
+  fi
+  if [[ -n "${host_ip}" ]] && command -v ip >/dev/null 2>&1; then
+    detected="$(ip -o -4 addr show to "${host_ip}/32" 2>/dev/null | awk '{print $2; exit}' || true)"
+    if [[ -n "${detected}" ]] && validate_iface "${detected}"; then
+      printf '%s\n' "${detected}"
+      return 0
+    fi
+  fi
+  printf '%s\n' "tailscale0"
 }
 
 detect_default_netdev() {
@@ -211,13 +286,14 @@ wait_for_host_ip() {
 }
 
 show_status() {
-  local host_ip ios_ip_val ip_fwd dev gro_state route_label="PENDING APPROVAL" r
+  local host_ip ios_ip_val ts_iface ip_fwd dev gro_state route_label="PENDING APPROVAL" r
   local -a routes=()
   require_cmd tailscale
   require_cmd nft
 
   host_ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
   ios_ip_val="$(detect_ios_ip || true)"
+  ts_iface="$(detect_ts_iface "${host_ip}")"
   ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown)"
   mapfile -t routes < <(read_primary_routes)
   if (( ${#routes[@]} > 0 )); then
@@ -238,6 +314,7 @@ show_status() {
 
   echo "=== Surge Tailscale Reflector Status ==="
   echo "Reflector IP : ${host_ip:-<offline>}"
+  echo "TS Interface : ${ts_iface}"
   echo "iOS IP(s)    : ${ios_ip_val:-<unset>}"
   echo "Reflect IP   : ${REFLECT_IP}/32"
   echo "Route Status : ${route_label}"
@@ -285,15 +362,17 @@ require_cmd tailscale
 require_cmd nft
 
 if [[ "${MODE}" == "remove" ]]; then
+  HOST_IP_NOW="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+  TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP_NOW}")"
   nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
   if command -v iptables >/dev/null 2>&1; then
     for ip in "${IOS_IPS[@]}"; do
-      while iptables -C FORWARD -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
-        iptables -D FORWARD -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
+      while iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
+        iptables -D FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
       done
     done
   fi
-  if [[ -n "$(tailscale ip -4 2>/dev/null | head -n 1 || true)" ]]; then
+  if [[ -n "${HOST_IP_NOW}" ]]; then
     mapfile -t base < <(read_advertised_routes "${REFLECT_IP}/32")
     if (( ${#base[@]} > 0 )); then
       tailscale set --advertise-routes="$(join_routes "${base[@]}")"
@@ -312,6 +391,7 @@ if [[ -z "${HOST_IP}" ]]; then
   echo "No valid Tailscale IPv4 found after ${TAILSCALE_WAIT_SECS}s; is tailscaled logged in and online?" >&2
   exit 1
 fi
+TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP}")"
 
 # 1. IPv4 forwarding, persisted across reboot
 printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
@@ -320,7 +400,7 @@ sysctl -w net.ipv4.ip_forward=1 >/dev/null
 # 2. Optional UDP GRO forwarding acceleration (best-effort, non-fatal)
 apply_udp_gro
 
-# 3. Advertise 10.7.0.1/32 alongside existing advertised routes.
+# 3. Advertise 10.7.0.1/32 alongside existing advertised subnet routes.
 #    Approve it afterwards in the Tailscale admin console.
 mapfile -t base < <(read_advertised_routes "${REFLECT_IP}/32")
 if (( ${#base[@]} > 0 )); then
@@ -329,24 +409,25 @@ else
   tailscale set --advertise-routes="${REFLECT_IP}/32"
 fi
 
-# 4. Independent nftables table: match only configured iOS device IP(s).
-#    DNAT rewrites destination to the originating device; SNAT makes the
-#    return path symmetric through this host.
-nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
+# 4. Atomic nftables table update: match only configured iOS device IP(s).
+#    `add table` + `flush table` + table definition executes in a single
+#    kernel transaction across all nftables versions without a gap window.
 {
+  printf 'add table ip %s\n' "${NFT_TABLE}"
+  printf 'flush table ip %s\n' "${NFT_TABLE}"
   printf 'table ip %s {\n' "${NFT_TABLE}"
   printf '    chain prerouting {\n'
   printf '        type nat hook prerouting priority dstnat - 10; policy accept;\n'
   for ip in "${IOS_IPS[@]}"; do
-    printf '        iifname "tailscale0" ip saddr %s ip daddr %s counter dnat to %s\n' \
-      "${ip}" "${REFLECT_IP}" "${ip}"
+    printf '        iifname "%s" ip saddr %s ip daddr %s counter dnat to %s\n' \
+      "${TS_IFACE_RESOLVED}" "${ip}" "${REFLECT_IP}" "${ip}"
   done
   printf '    }\n'
   printf '    chain postrouting {\n'
   printf '        type nat hook postrouting priority srcnat - 10; policy accept;\n'
   for ip in "${IOS_IPS[@]}"; do
-    printf '        oifname "tailscale0" ip saddr %s ip daddr %s counter snat to %s\n' \
-      "${ip}" "${ip}" "${HOST_IP}"
+    printf '        oifname "%s" ip saddr %s ip daddr %s counter snat to %s\n' \
+      "${TS_IFACE_RESOLVED}" "${ip}" "${ip}" "${HOST_IP}"
   done
   printf '    }\n'
   printf '}\n'
@@ -355,8 +436,8 @@ nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
 # 5. Docker sets FORWARD policy DROP; allow the hairpin through for each device.
 if command -v iptables >/dev/null 2>&1 && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
   for ip in "${IOS_IPS[@]}"; do
-    iptables -C FORWARD -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
-      || iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s "${ip}" -d "${ip}" -j ACCEPT
+    iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
+      || iptables -I FORWARD 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
   done
 fi
 

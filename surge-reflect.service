@@ -1,7 +1,7 @@
 [Unit]
 Description=Surge Loopback 10.7.0.1 Tailscale nftables Reflector
 After=network-online.target tailscaled.service docker.service
-Wants=tailscaled.service
+Wants=network-online.target tailscaled.service
 
 [Service]
 Type=oneshot

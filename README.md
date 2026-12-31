@@ -24,6 +24,17 @@
 
 因此需要一台常开的 Tailnet Linux 主机充当反射器（家里的 NAS、软路由、小鸡 VPS 均可）。
 
+## 仓库文件一览
+
+| 文件 | 作用 |
+| --- | --- |
+| `surge-reflect.sh` | 核心反射脚本（支持单/多设备、原子 nftables 更新、UDP GRO 加速、`remove` 与脱敏 `status`） |
+| `install.sh` | 一键安装 / 无残留更新 IP / `--uninstall` 卸载脚本 |
+| `surge-reflect.service` | `systemd` 持久化服务单元 |
+| `surge-reflect.sgmodule` | Surge 参数化模块（`#!arguments=policy:MyTailscale`，支持 URL 导入） |
+| `SKILL.md` | 面向个人 AI 助理的标准部署与排障 Skill |
+| `tests/test_surge_reflect.sh` | 无副作用隔离单元测试套件（随 GitHub Actions CI 自动运行） |
+
 ## 前提条件
 
 - **iPhone / Surge**：Surge iOS **6.2.0+**（需要 `allow-peer-access` 与 `peer-passthrough-ports`，分别自 6.0.0 / 6.1.0 起支持），已配置内置 `[Tailscale <section-name>]` 节点并在线，记下该 iPhone 在 Tailscale 中的 IPv4 地址（下文称 `IOS_IP`）。
@@ -54,8 +65,8 @@ sudo ./install.sh
 - 开启并持久化 `net.ipv4.ip_forward = 1`（写入 `/etc/sysctl.d/99-surge-reflect.conf`）；
 - 自动尝试为默认网卡开启 Tailscale 推荐的 UDP GRO 转发加速（`rx-udp-gro-forwarding on`，网卡不支持时静默跳过，可通过 `ENABLE_UDP_GRO=0` 关闭）；
 - 开机自启时自动等待 `tailscaled` 就绪拿到 IPv4（默认最多 15 秒），避免开机竞态失败；
-- 优先读取本机 `tailscale debug prefs` 中已配置的 `AdvertiseRoutes`（不可用时回退 `PrimaryRoutes`），在其基础上无损拼接 `10.7.0.1/32`，不会误删已有待批准路由或 HA 子网路由；
-- 创建独立 nftables 表 `ip surge_reflect`，为每个指定的 iOS 设备生成独立的 DNAT/SNAT 规则与计数器；
+- 优先读取本机 `tailscale debug prefs` 中已配置的 `AdvertiseRoutes`（不可用时回退 `PrimaryRoutes`），自动过滤 Exit Node 默认路由（`0.0.0.0/0`、`::/0`）并无损拼接 `10.7.0.1/32`，与 Exit Node、待批准路由或 HA 子网路由完美共存；
+- 自动探测绑定 Tailscale IP 的网络接口（默认 `tailscale0`，也支持通过 `TS_IFACE` 覆盖），以单次内核原子事务加载独立 nftables 表 `ip surge_reflect`，为每个指定的 iOS 设备生成独立的 DNAT/SNAT 规则与计数器；
 - 若检测到 Docker 将 `iptables` 的 `FORWARD` 策略设为 `DROP`，自动为每个设备插入 `tailscale0` hairpin 放行规则；
 - **支持重复执行无残留更新**：更换或增删设备 IP 时直接重跑 `sudo ./install.sh <新IP列表>`，脚本会先停止旧服务清理旧规则，再原子更新并重启生效。
 

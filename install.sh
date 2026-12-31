@@ -105,6 +105,13 @@ for cmd in tailscale nft systemctl; do
   fi
 done
 
+for req_file in surge-reflect.sh "${SERVICE_SRC}"; do
+  if [[ ! -f "${req_file}" ]]; then
+    echo "Missing required file in $(pwd): ${req_file}" >&2
+    exit 1
+  fi
+done
+
 if [[ -n "${ARG}" ]]; then
   EFFECTIVE_IP="$(normalize_ios_ips "${ARG}" || true)"
   if [[ -z "${EFFECTIVE_IP}" ]]; then
