@@ -18,7 +18,7 @@
 ---
 
 > [!TIP]
-> **内置 AI 助理 Skill**：直接把本仓库交给你的个人 AI 助理并让它阅读 [`SKILL.md`](SKILL.md)，它会按流程完成主机体检、脚本部署指引、Surge 配置生成与计数排障（如已接入 Surge MCP，还可直接辅助做规则命中验证）。
+> **内置 AI 助理 Skill**：直接把本仓库交给你的个人 AI 助理并让它阅读 [`SKILL.md`](SKILL.md)，它会按流程完成主机体检、脚本部署指引、Surge 配置生成与计数排障（如已接入 Surge MCP，还可按段落直接读写配置并做规则命中验证）。
 
 ## 为什么需要这个项目？
 
@@ -44,7 +44,7 @@
 ## 前提条件
 
 - **iPhone / iPad**：Surge iOS **6.2.0+**（需 `allow-peer-access` 与 `peer-passthrough-ports`），已配置内置 `[Tailscale <section-name>]` 节点并在线，记下设备的 Tailscale IPv4（下文称 `IOS_IP`）。
-- **反射主机**：常开 Linux + Tailscale 已入网 + `nftables` + `systemd`（Debian/Ubuntu：`apt install nftables`；Arch：`pacman -S nftables`）。
+- **反射主机**：常开 Linux + Tailscale 已入网 + `nftables` + `systemd` + `python3`（或 `jq`）（Debian/Ubuntu：`apt install nftables`；Arch：`pacman -S nftables`）。
 - **应用侧（以 SideStore 为例）**：关闭 `Use Local VPN`，`Device IP` 设为 `10.7.0.1`，刷新时保持连接可上网的 Wi-Fi。
 
 ---

@@ -7,11 +7,11 @@ description: Deploy, verify, troubleshoot, or roll back a Tailscale external ref
 
 You are the user's personal AI assistant. This repository is a skill for you: read it and guide or execute the setup directly rather than only explaining concepts. Human-facing documentation is in `README.md`; this file is your operating procedure.
 
-## Surge MCP capability boundary
+## Surge MCP capability
 
 Surge iOS 6.0.0+ / Mac 6.11.0+ exposes a built-in MCP server (`POST /v1/mcp` when `http-api` and `http-api-mcp = true` are enabled). If the user's Surge MCP is connected:
-- **Use MCP for**: checking running status, listing policies/modules, evaluating rule matches for `10.7.0.1`, toggling `surge-reflect.sgmodule`, and triggering profile reloads.
-- **Do NOT assume MCP can edit `[Tailscale <section-name>]` text in the main profile**: Surge's HTTP API / MCP does not provide arbitrary raw-section profile editing. Always generate exact minimal diff snippets for `[Tailscale <section-name>]` (and `[General]`/`[Rule]` if not using `.sgmodule`) for the user to paste, and never echo back their `auth-key`.
+- **Reading & editing profile sections**: Surge MCP supports incremental section-level profile editing (`get_profile_section` / `replace_profile_section` with revision checks, automatic validation, and hot reload), as well as status inspection, rule-match evaluation for `10.7.0.1`, and module toggling.
+- **Safety rules when editing via MCP**: Always read the target section first (`[General]`, `[Tailscale <section-name>]`, `[Rule]`), show the exact minimal diff to the user and get approval before calling `replace_profile_section`, preserve existing fields verbatim, and **never echo back `auth-key`**. If MCP is not connected (or returns `403`), fall back to giving the user exact GUI steps / config snippets to paste.
 
 ## What this solves
 
@@ -25,7 +25,7 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 
 1. **Verify prerequisites first**:
    - iPhone running Surge iOS **6.2.0+** (or 6.1.0+ if testing ahead of upgrade; requires native `[Tailscale <section-name>]`, `allow-peer-access`, and `peer-passthrough-ports`), with its embedded Tailscale policy online.
-   - An always-on Linux host on the same Tailnet with `tailscale`, `nftables` (`nft`), and `systemd`.
+   - An always-on Linux host on the same Tailnet with `tailscale`, `nftables` (`nft`), `systemd`, and `python3` (or `jq`).
    - If either prerequisite is missing (for example, `tailscale` is not installed on the Linux host yet), stop and tell the user clearly instead of improvising unsupported workarounds.
 2. **Show exact changes and get approval** before modifying the server or asking the user to alter Surge config, unless they already asked you to execute directly. Never ask the user to send a `sudo` password.
 3. **Recon read-only first**:

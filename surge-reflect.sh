@@ -10,11 +10,11 @@
 #   IOS_IP=100.x.x.x ./surge-reflect.sh                  # single device
 #   IOS_IP=100.x.x.1,100.x.x.2 ./surge-reflect.sh        # multiple devices
 #   IOS_IP=100.x.x.x ./surge-reflect.sh remove           # tear down + restore routes
-#   ./surge-reflect.sh status                            # read-only status & counters
+#   sudo ./surge-reflect.sh status                       # read-only status & counters
 #
 # IOS_IP is one or more comma-separated iOS Tailscale IPv4 addresses
-# (Surge's embedded Tailscale policy). Run apply/remove as root.
-# Requires: tailscale, nftables.
+# (Surge's embedded Tailscale policy). Run apply/remove/status as root.
+# Requires: tailscale, nftables, and python3 or jq.
 set -euo pipefail
 
 REFLECT_IP="10.7.0.1"
@@ -50,6 +50,20 @@ validate_ios_ip() {
     return 1
   fi
   return 0
+}
+
+is_tailscale_cgnat() {
+  local ip="$1"
+  local o1 o2
+  IFS='.' read -r o1 o2 _ _ <<< "${ip}"
+  (( 10#${o1} == 100 && 10#${o2} >= 64 && 10#${o2} <= 127 ))
+}
+
+warn_if_non_cgnat() {
+  local ip="$1"
+  if ! is_tailscale_cgnat "${ip}"; then
+    echo "WARNING: IOS_IP '${ip}' is outside Tailscale's default 100.64.0.0/10 range (ignore if using custom Headscale prefixes)." >&2
+  fi
 }
 
 validate_iface() {
@@ -99,6 +113,13 @@ require_cmd() {
   fi
 }
 
+require_json_parser() {
+  if ! command -v python3 >/dev/null 2>&1 && ! command -v jq >/dev/null 2>&1; then
+    echo "Missing required JSON parser: install python3 or jq." >&2
+    exit 1
+  fi
+}
+
 require_root() {
   if [[ "${SKIP_ROOT_CHECK:-0}" != "1" && "${EUID}" -ne 0 ]]; then
     echo "Please run as root (e.g. sudo $0 $*)." >&2
@@ -107,8 +128,7 @@ require_root() {
 }
 
 # Extract string items from a JSON array field (top-level or under "Self").
-# Handles compact single-line arrays (including "[]") and pretty-printed arrays.
-# Always excludes exit-node default routes (0.0.0.0/0, ::/0) when requested.
+# Requires python3 or jq; fails loudly on malformed JSON instead of guessing.
 extract_routes_json() {
   local json="$1"
   local field="$2"
@@ -152,44 +172,8 @@ for r in routes:
     return 0
   fi
 
-  # Pure awk fallback: safely handles single-line "[]", single-line ["a","b"], and multiline arrays.
-  printf '%s\n' "${json}" | awk -v key="\"${field}\"" -v ex="${exclude}" -v fd="${filter_defaults}" '
-    function emit(val) {
-      gsub(/^[ \t"]+|[ \t",]+$/, "", val)
-      if (val != "" && val != ex && (fd != "1" || (val != "0.0.0.0/0" && val != "::/0"))) {
-        print val
-      }
-    }
-    !in_arr {
-      pos = index($0, key)
-      if (pos > 0) {
-        rest = substr($0, pos + length(key))
-        if (rest ~ /^[ \t]*:[ \t]*\[/) {
-          sub(/^[ \t]*:[ \t]*\[/, "", rest)
-          close_pos = index(rest, "]")
-          if (close_pos > 0) {
-            content = substr(rest, 1, close_pos - 1)
-            n = split(content, parts, ",")
-            for (i = 1; i <= n; i++) emit(parts[i])
-            next
-          }
-          in_arr = 1
-          if (rest != "") emit(rest)
-          next
-        }
-      }
-    }
-    in_arr {
-      close_pos = index($0, "]")
-      if (close_pos > 0) {
-        content = substr($0, 1, close_pos - 1)
-        if (content != "") emit(content)
-        in_arr = 0
-        next
-      }
-      emit($0)
-    }
-  '
+  echo "Missing required JSON parser: install python3 or jq." >&2
+  return 1
 }
 
 # Read currently approved PrimaryRoutes from tailscale status JSON.
@@ -203,13 +187,15 @@ read_primary_routes() {
 
 # Read currently advertised subnet routes from local Tailscale prefs so
 # pending or HA routes are never dropped, while excluding exit-node default
-# routes (0.0.0.0/0, ::/0) which `tailscale set --advertise-routes` rejects.
+# routes (0.0.0.0/0, ::/0). If `debug prefs` returns non-empty output that
+# fails to parse, fail loudly instead of falling back to PrimaryRoutes
+# (which would clobber pending/HA routes).
 read_advertised_routes() {
   local exclude="${1:-}"
   local prefs_json=""
-  prefs_json="$(tailscale debug prefs 2>/dev/null || true)"
-  if [[ -n "${prefs_json}" ]]; then
-    extract_routes_json "${prefs_json}" "AdvertiseRoutes" "top" "${exclude}" "1" && return 0
+  if prefs_json="$(tailscale debug prefs 2>/dev/null)" && [[ -n "${prefs_json}" ]]; then
+    extract_routes_json "${prefs_json}" "AdvertiseRoutes" "top" "${exclude}" "1"
+    return $?
   fi
   read_primary_routes "${exclude}"
 }
@@ -309,9 +295,15 @@ iface_exists() {
 
 show_status() {
   local host_ip ios_ip_val ts_iface ts_iface_note="" ip_fwd dev gro_state route_label="PENDING APPROVAL" r
+  local is_root=1
   local -a routes=()
   require_cmd tailscale
   require_cmd nft
+  require_json_parser
+
+  if [[ "${SKIP_ROOT_CHECK:-0}" != "1" && "${EUID}" -ne 0 ]]; then
+    is_root=0
+  fi
 
   host_ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
   ios_ip_val="$(detect_ios_ip || true)"
@@ -338,6 +330,9 @@ show_status() {
   fi
 
   echo "=== Surge Tailscale Reflector Status ==="
+  if (( is_root == 0 )); then
+    echo "WARNING: run with sudo/root to inspect nftables counters and iptables FORWARD rules."
+  fi
   echo "Reflector IP : ${host_ip:-<offline>}"
   echo "TS Interface : ${ts_iface}${ts_iface_note}"
   echo "iOS IP(s)    : ${ios_ip_val:-<unset>}"
@@ -352,13 +347,21 @@ show_status() {
     echo "  (none)"
   fi
   echo "--- nftables table ip ${NFT_TABLE} ---"
-  nft list table ip "${NFT_TABLE}" 2>/dev/null || echo "(table not loaded)"
-  if nft list ruleset 2>/dev/null | grep -Eq 'hook forward .*policy drop'; then
-    echo "WARNING: detected an nftables forward chain with 'policy drop' (check firewalld/ufw/nftables.conf if return traffic stalls)."
+  if (( is_root == 0 )); then
+    echo "(requires root: run with sudo)"
+  else
+    nft list table ip "${NFT_TABLE}" 2>/dev/null || echo "(table not loaded)"
+    if nft list ruleset 2>/dev/null | grep -Eq 'hook forward .*policy drop'; then
+      echo "WARNING: detected an nftables forward chain with 'policy drop' (check firewalld/ufw/nftables.conf if return traffic stalls)."
+    fi
   fi
   if command -v iptables >/dev/null 2>&1; then
     echo "--- iptables FORWARD policy ---"
-    iptables -S FORWARD 2>/dev/null | head -n 5 || true
+    if (( is_root == 0 )); then
+      echo "(requires root: run with sudo)"
+    else
+      iptables -S FORWARD 2>/dev/null | head -n 5 || true
+    fi
   fi
 }
 
@@ -382,9 +385,13 @@ PARSED_IOS_IPS="$(parse_ios_ips "${IOS_IP}")" || {
   exit 1
 }
 mapfile -t IOS_IPS <<< "${PARSED_IOS_IPS}"
+for ip in "${IOS_IPS[@]}"; do
+  warn_if_non_cgnat "${ip}"
+done
 
 require_cmd tailscale
 require_cmd nft
+require_json_parser
 acquire_lock
 
 if [[ "${MODE}" == "remove" ]]; then
@@ -430,15 +437,8 @@ if ! iface_exists "${TS_IFACE_RESOLVED}"; then
   exit 1
 fi
 
-# 1. IPv4 forwarding, persisted across reboot
-printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
-sysctl -w net.ipv4.ip_forward=1 >/dev/null
-
-# 2. Optional UDP GRO forwarding acceleration (best-effort, non-fatal)
-apply_udp_gro
-
-# 3. Advertise 10.7.0.1/32 alongside existing advertised subnet routes.
-#    Approve it afterwards in the Tailscale admin console.
+# Read existing advertised routes upfront before mutating host state so
+# malformed prefs abort cleanly without leaving partial state.
 BASE_ROUTES_RAW="$(read_advertised_routes "${REFLECT_IP}/32")" || {
   echo "Failed to parse existing Tailscale routes; aborting to avoid clobbering routes." >&2
   exit 1
@@ -447,15 +447,16 @@ base=()
 if [[ -n "${BASE_ROUTES_RAW}" ]]; then
   mapfile -t base <<< "${BASE_ROUTES_RAW}"
 fi
-if (( ${#base[@]} > 0 )); then
-  tailscale set --advertise-routes="$(join_routes "${base[@]}" "${REFLECT_IP}/32")"
-else
-  tailscale set --advertise-routes="${REFLECT_IP}/32"
-fi
 
-# 4. Atomic nftables table update: match only configured iOS device IP(s).
-#    `add table` + `flush table` + table definition executes in a single
-#    kernel transaction across all nftables versions without a gap window.
+# 1. IPv4 forwarding, persisted across reboot
+printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+# 2. Optional UDP GRO forwarding acceleration (best-effort, non-fatal)
+apply_udp_gro
+
+# 3. Atomic nftables table update BEFORE advertising the subnet route so
+#    packets arriving immediately after route advertisement are never dropped.
 {
   printf 'add table ip %s\n' "${NFT_TABLE}"
   printf 'flush table ip %s\n' "${NFT_TABLE}"
@@ -477,12 +478,20 @@ fi
   printf '}\n'
 } | nft -f -
 
-# 5. Docker sets FORWARD policy DROP; allow the hairpin through for each device.
+# 4. Docker sets FORWARD policy DROP; allow the hairpin through for each device.
 if command -v iptables >/dev/null 2>&1 && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
   for ip in "${IOS_IPS[@]}"; do
     iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
       || iptables -I FORWARD 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
   done
+fi
+
+# 5. Advertise 10.7.0.1/32 only after local reflection rules are active.
+#    Approve it afterwards in the Tailscale admin console.
+if (( ${#base[@]} > 0 )); then
+  tailscale set --advertise-routes="$(join_routes "${base[@]}" "${REFLECT_IP}/32")"
+else
+  tailscale set --advertise-routes="${REFLECT_IP}/32"
 fi
 
 nft list table ip "${NFT_TABLE}"

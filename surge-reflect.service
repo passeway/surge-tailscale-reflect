@@ -2,11 +2,15 @@
 Description=Surge Loopback 10.7.0.1 Tailscale nftables Reflector
 After=network-online.target tailscaled.service docker.service
 Wants=network-online.target tailscaled.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# EDIT: set IOS_IP to the iPhone's Tailscale IP (or pass it to install.sh)
+Restart=on-failure
+RestartSec=10
+# EDIT: set IOS_IP to the iOS Tailscale IP(s) (or pass it to install.sh)
 Environment=IOS_IP=100.x.x.x
 ExecStart=/usr/local/sbin/surge-reflect.sh
 ExecStop=/usr/local/sbin/surge-reflect.sh remove

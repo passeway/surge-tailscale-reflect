@@ -78,6 +78,19 @@ normalize_ios_ips() {
   printf '%s\n' "${out}"
 }
 
+warn_if_non_cgnat_list() {
+  local raw="$1"
+  local ip o1 o2
+  local -a ips=()
+  IFS=',' read -r -a ips <<< "${raw}"
+  for ip in "${ips[@]}"; do
+    IFS='.' read -r o1 o2 _ _ <<< "${ip}"
+    if ! (( 10#${o1} == 100 && 10#${o2} >= 64 && 10#${o2} <= 127 )); then
+      echo "WARNING: IOS_IP '${ip}' is outside Tailscale's default 100.64.0.0/10 range (ignore if using custom Headscale prefixes)." >&2
+    fi
+  done
+}
+
 ARG="${1:-}"
 
 if [[ "${ARG}" == "-h" || "${ARG}" == "--help" ]]; then
@@ -106,6 +119,11 @@ for cmd in tailscale nft systemctl; do
   fi
 done
 
+if ! command -v python3 >/dev/null 2>&1 && ! command -v jq >/dev/null 2>&1; then
+  echo "Missing required JSON parser: install python3 or jq." >&2
+  exit 1
+fi
+
 for req_file in surge-reflect.sh "${SERVICE_SRC}"; do
   if [[ ! -f "${req_file}" ]]; then
     echo "Missing required file in $(pwd): ${req_file}" >&2
@@ -128,6 +146,8 @@ else
   fi
 fi
 
+warn_if_non_cgnat_list "${EFFECTIVE_IP}"
+
 # Stop any running instance BEFORE replacing the unit so ExecStop cleans up
 # the previous IOS_IP's iptables/nft rules cleanly (also ensures oneshot re-runs).
 if systemctl is-active --quiet surge-reflect.service 2>/dev/null; then
@@ -146,6 +166,10 @@ trap - EXIT
 
 systemctl daemon-reload
 systemctl enable surge-reflect.service
-systemctl restart surge-reflect.service
+if ! systemctl restart surge-reflect.service; then
+  systemctl --no-pager status surge-reflect.service || true
+  echo "Restart failed. Inspect logs with: journalctl -u surge-reflect.service -n 50 --no-pager" >&2
+  exit 1
+fi
 systemctl --no-pager status surge-reflect.service || true
 "${BIN_DST}" status
