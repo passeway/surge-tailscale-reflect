@@ -169,9 +169,9 @@ for r in routes:
   if command -v jq >/dev/null 2>&1; then
     local jq_expr jq_out
     if [[ "${scope}" == "self" ]]; then
-      jq_expr="(.Self.${field} // [])[]"
+      jq_expr="if type != \"object\" then error else (.Self // {}) | if type != \"object\" then error else (.${field} // []) | if type != \"array\" then error else .[] | strings end end end"
     else
-      jq_expr="(.${field} // [])[]"
+      jq_expr="if type != \"object\" then error else (.${field} // []) | if type != \"array\" then error else .[] | strings end end"
     fi
     jq_out="$(printf '%s\n' "${json}" | jq -r "${jq_expr}" 2>/dev/null)" || return 1
     if [[ -n "${jq_out}" ]]; then
@@ -253,11 +253,40 @@ detect_ts_iface() {
 }
 
 detect_default_netdev() {
+  local dev=""
   if ! command -v ip >/dev/null 2>&1; then
     return 0
   fi
-  ip -o route get 1.1.1.1 2>/dev/null \
-    | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true
+  dev="$(ip -o route get 1.1.1.1 2>/dev/null \
+    | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+  if [[ -z "${dev}" ]]; then
+    dev="$(ip -o -6 route get 2606:4700:4700::1111 2>/dev/null \
+      | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+  fi
+  printf '%s\n' "${dev}"
+}
+
+read_ip_forward() {
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown
+  elif [[ -r /proc/sys/net/ipv4/ip_forward ]]; then
+    cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo unknown
+  else
+    echo unknown
+  fi
+}
+
+enable_ip_forward() {
+  mkdir -p "$(dirname "${SYSCTL_FILE}")"
+  printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+  elif [[ -w /proc/sys/net/ipv4/ip_forward ]]; then
+    printf '1\n' > /proc/sys/net/ipv4/ip_forward
+  else
+    echo "Cannot enable net.ipv4.ip_forward (missing sysctl and unwritable /proc/sys/net/ipv4/ip_forward)." >&2
+    exit 1
+  fi
 }
 
 apply_udp_gro() {
@@ -321,7 +350,7 @@ show_status() {
   if ! iface_exists "${ts_iface}"; then
     ts_iface_note=" (missing)"
   fi
-  ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown)"
+  ip_fwd="$(read_ip_forward)"
   mapfile -t routes < <(read_primary_routes 2>/dev/null || true)
   if (( ${#routes[@]} > 0 )); then
     for r in "${routes[@]}"; do
@@ -362,7 +391,7 @@ show_status() {
   else
     nft list table ip "${NFT_TABLE}" 2>/dev/null || echo "(table not loaded)"
     if nft list ruleset 2>/dev/null | grep -Eq 'hook forward .*policy drop'; then
-      echo "WARNING: detected an nftables forward chain with 'policy drop' (check firewalld/ufw/nftables.conf if return traffic stalls)."
+      echo "NOTE: detected an nftables forward chain with 'policy drop' (ensure ${ts_iface} hairpin is allowed if return traffic stalls)."
     fi
   fi
   if command -v iptables >/dev/null 2>&1; then
@@ -374,6 +403,11 @@ show_status() {
     fi
   fi
 }
+
+if (( $# > 1 )); then
+  echo "Usage: IOS_IP=100.x.x.x[,100.x.x.y] $0 [apply|remove|status]" >&2
+  exit 1
+fi
 
 MODE="${1:-apply}"
 
@@ -459,8 +493,7 @@ if [[ -n "${BASE_ROUTES_RAW}" ]]; then
 fi
 
 # 1. IPv4 forwarding, persisted across reboot
-printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
-sysctl -w net.ipv4.ip_forward=1 >/dev/null
+enable_ip_forward
 
 # 2. Optional UDP GRO forwarding acceleration (best-effort, non-fatal)
 apply_udp_gro

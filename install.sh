@@ -15,6 +15,11 @@ SERVICE_SRC="surge-reflect.service"
 SERVICE_DST="${SERVICE_DST:-/etc/systemd/system/surge-reflect.service}"
 SYSCTL_DST="${SYSCTL_DST:-/etc/sysctl.d/99-surge-reflect.conf}"
 
+if (( $# > 1 )); then
+  echo "Too many arguments. Pass multiple IPs comma-separated, e.g.: sudo $0 100.64.1.2,100.64.1.3" >&2
+  exit 1
+fi
+
 ARG="${1:-}"
 
 if [[ "${ARG}" == "-h" || "${ARG}" == "--help" ]]; then
@@ -160,6 +165,10 @@ install -m 0755 surge-reflect.sh "${BIN_DST}"
 TMP_SVC="$(mktemp "$(dirname "${SERVICE_DST}")/.surge-reflect.service.XXXXXX")"
 trap 'rm -f "${TMP_SVC}"' EXIT
 sed "s|^Environment=.*IOS_IP=.*|Environment=IOS_IP=${EFFECTIVE_IP}|" "${SERVICE_SRC}" > "${TMP_SVC}"
+if ! grep -qx "Environment=IOS_IP=${EFFECTIVE_IP}" "${TMP_SVC}"; then
+  echo "Failed to inject Environment=IOS_IP into ${SERVICE_SRC} (missing Environment=IOS_IP= line)." >&2
+  exit 1
+fi
 chmod 0644 "${TMP_SVC}"
 mv -f "${TMP_SVC}" "${SERVICE_DST}"
 trap - EXIT

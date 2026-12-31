@@ -29,7 +29,7 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
    - If either prerequisite is missing (for example, `tailscale` is not installed on the Linux host yet), stop and tell the user clearly instead of improvising unsupported workarounds.
 2. **Show exact changes and get approval** before modifying the server or asking the user to alter Surge config, unless they already asked you to execute directly. Never ask the user to send a `sudo` password.
 3. **Recon read-only first**:
-   - Reflector host: `command -v tailscale nft iptables`, `tailscale ip -4`, approved routes (`tailscale status --self --json` -> `Self.PrimaryRoutes`), `sysctl -n net.ipv4.ip_forward`, and whether Docker/ufw/firewalld sets `FORWARD DROP`.
+   - Reflector host: `command -v tailscale nft iptables python3 jq`, `tailscale ip -4`, approved routes (`tailscale status --self --json` -> `Self.PrimaryRoutes`), `sysctl -n net.ipv4.ip_forward`, and whether Docker/ufw/firewalld sets `FORWARD DROP`.
    - iPhone / Surge: iPhone's Tailscale IPv4 (`IOS_IP`), the `[Proxy]` policy name (e.g., `MyTailscale`), its linked `[Tailscale <section-name>]` block, existing `[General]` (`tun-included-routes`, `tun-excluded-routes`, `ipv6-vif`), and top `[Rule]` entries. Warn the user to mask `auth-key` when pasting config snippets.
 4. **Always merge, never clobber**:
    - Never overwrite existing approved Tailscale subnet routes with only `10.7.0.1/32`.
@@ -41,7 +41,7 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 1. **Reflector host**:
    - Copy `surge-reflect.sh`, `surge-reflect.service`, and `install.sh` to the Linux reflector host.
    - Run `sudo ./install.sh <IOS_IP>` (supports comma-separated multi-device IPs like `100.64.1.2,100.64.1.3`, or edit `Environment=IOS_IP=...` in `surge-reflect.service` and run `sudo ./install.sh`). Re-running `install.sh` with updated IPs stops the previous service first so stale rules are cleaned cleanly.
-   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot, enables best-effort `ethtool` UDP GRO forwarding, preserves existing subnet routes from `tailscale debug prefs` (`AdvertiseRoutes`, filtering out Exit Node `0.0.0.0/0` / `::/0`, falling back to `PrimaryRoutes`), advertises `10.7.0.1/32`, auto-detects the Tailscale interface (override with `TS_IFACE`), atomically updates an independent nft table `ip surge_reflect` with per-device DNAT/SNAT counters, and inserts `iptables` hairpin `ACCEPT` rules if Docker set `FORWARD` to `DROP`.
+   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot (with `systemd` `Restart=on-failure` backoff), enables best-effort `ethtool` UDP GRO forwarding, verifies existing subnet routes from `tailscale debug prefs` (`AdvertiseRoutes`, filtering out Exit Node `0.0.0.0/0` / `::/0`; fails closed if prefs JSON is malformed), auto-detects and verifies the Tailscale interface (override with `TS_IFACE`), atomically loads an independent nft table `ip surge_reflect` + Docker `iptables` hairpin rules first, and advertises `10.7.0.1/32` last.
 2. **Tailscale admin console**:
    - User approves `10.7.0.1/32` under Machines -> reflector host -> subnet routes.
    - Verify with `sudo /usr/local/sbin/surge-reflect.sh status` that `PrimaryRoutes` includes `10.7.0.1/32` before proceeding.

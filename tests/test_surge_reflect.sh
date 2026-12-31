@@ -88,7 +88,12 @@ EOF
 cat > "${MOCK_BIN}/ip" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == "-o" && "$2" == "route" ]]; then
+  if [[ "${MOCK_IPV6_ONLY_ROUTE:-0}" == "1" ]]; then
+    exit 2
+  fi
   echo "1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2 uid 0"
+elif [[ "$1" == "-o" && "$2" == "-6" && "$3" == "route" ]]; then
+  echo "2606:4700:4700::1111 via fe80::1 dev eth6 src 2001:db8::1"
 elif [[ "$1" == "-o" && "$2" == "-4" && "$3" == "addr" ]]; then
   if [[ "${MOCK_IFACE_MISSING:-0}" == "1" ]]; then
     exit 0
@@ -151,7 +156,11 @@ for bad_ip in "100.x.x.x" "999.1.1.1" "100.08.1.2" "100.010.1.2" "10.7.0.1" "127
     exit 1
   fi
 done
-echo "PASS 1: bad/octal/loopback/injection IOS_IP rejected"
+if IOS_IP="100.64.1.2" "${SCRIPT}" apply extra >/dev/null 2>&1; then
+  echo "FAIL: surge-reflect.sh accepted unexpected extra arguments" >&2
+  exit 1
+fi
+echo "PASS 1: bad/octal/loopback/injection IOS_IP and extra args rejected"
 
 # Test 2: Apply order MUST load nft + iptables BEFORE advertising route
 : > "${LOG_FILE}"
@@ -259,7 +268,7 @@ grep -q 'iOS IP(s)    : 100.64.9.9,100.64.9.10' <<< "${STATUS_OK}"
 grep -q 'Reflector IP : 100.64.0.10' <<< "${STATUS_OK}"
 grep -q 'Route Status : APPROVED' <<< "${STATUS_OK}"
 grep -q 'UDP GRO Fwd  : on (eth0)' <<< "${STATUS_OK}"
-grep -q "WARNING: detected an nftables forward chain with 'policy drop'" <<< "${STATUS_OK}"
+grep -q "NOTE: detected an nftables forward chain with 'policy drop'" <<< "${STATUS_OK}"
 if grep -q '203.0.113.99' <<< "${STATUS_OK}"; then
   echo "FAIL: status leaked public IP from Addrs!" >&2
   exit 1
@@ -283,6 +292,11 @@ for bad_arg in "100.08.1.2" "10.7.0.1" "100.64.1.2,127.0.0.1" "100.64.1.2,"; do
     exit 1
   fi
 done
+
+if "${INSTALLER}" "100.64.1.2" "100.64.1.3" >/dev/null 2>&1; then
+  echo "FAIL: install.sh silently ignored extra positional argument" >&2
+  exit 1
+fi
 
 : > "${LOG_FILE}"
 "${INSTALLER}" "100.64.1.2, 100.64.1.3, 100.64.1.2" >/dev/null
@@ -346,25 +360,30 @@ STATUS_MISSING="$(MOCK_IFACE_MISSING="1" "${SCRIPT}" status)"
 grep -q 'TS Interface : tailscale0 (missing)' <<< "${STATUS_MISSING}"
 echo "PASS 12: dynamic TS_IFACE detection, missing iface check, and injection rejection work"
 
-# Test 13: jq fallback works when python3 is absent and fails loudly on malformed JSON
+# Test 13: jq fallback works when python3 is absent (uses real jq when available) and rejects malformed/non-array JSON
 JQ_ONLY_BIN="${TMPDIR}/jqonly"
 mkdir -p "${JQ_ONLY_BIN}"
 for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool flock mkdir dirname; do
   tpath="$(command -v "${tool}" || true)"
   [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${JQ_ONLY_BIN}/${tool}"
 done
-cat > "${JQ_ONLY_BIN}/jq" <<'EOF'
+REAL_JQ="$(command -v jq || true)"
+if [[ -n "${REAL_JQ}" ]]; then
+  ln -sf "${REAL_JQ}" "${JQ_ONLY_BIN}/jq"
+else
+  cat > "${JQ_ONLY_BIN}/jq" <<'EOF'
 #!/usr/bin/env bash
 input="$(cat)"
-if [[ "${input}" == *"{broken"* ]]; then
+if [[ "${input}" == *"{broken"* || "${input}" == *"not-a-list"* || "${input}" == "[]" ]]; then
   echo "parse error" >&2
   exit 5
 fi
-if [[ "$*" == *".AdvertiseRoutes"* ]]; then
+if [[ "$*" == *"AdvertiseRoutes"* ]]; then
   printf '0.0.0.0/0\n::/0\n192.168.99.0/24\n10.7.0.1/32\n'
 fi
 EOF
-chmod +x "${JQ_ONLY_BIN}/jq"
+  chmod +x "${JQ_ONLY_BIN}/jq"
+fi
 
 : > "${LOG_FILE}"
 export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":["0.0.0.0/0","::/0","192.168.99.0/24","10.7.0.1/32"]}'
@@ -372,17 +391,19 @@ PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.99.0/24,10.7.0.1/32$' "${LOG_FILE}"
 
 : > "${LOG_FILE}"
-export MOCK_TS_PREFS_JSON='{broken json'
-export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.99.0/24"]}}'
-if PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
-  echo "FAIL: jq fallback did not abort on malformed debug prefs" >&2
-  exit 1
-fi
+for bad_jq_prefs in '{broken json' '[]' '{"AdvertiseRoutes":"not-a-list"}'; do
+  export MOCK_TS_PREFS_JSON="${bad_jq_prefs}"
+  export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.99.0/24"]}}'
+  if PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+    echo "FAIL: jq fallback did not abort on bad prefs '${bad_jq_prefs}'" >&2
+    exit 1
+  fi
+done
 if grep -q '^tailscale set ' "${LOG_FILE}"; then
   echo "FAIL: called tailscale set after jq parse failure" >&2
   exit 1
 fi
-echo "PASS 13: jq fallback filters Exit Node routes and aborts on malformed JSON"
+echo "PASS 13: jq fallback filters Exit Node routes and aborts on malformed/wrong-type JSON"
 
 # Test 14: Fails cleanly when neither python3 nor jq is installed
 NO_JSON_BIN="${TMPDIR}/nojson"
@@ -425,5 +446,18 @@ for fn in ("validate_ipv4", "validate_ios_ip"):
     assert a == b, f"{fn} drifted between surge-reflect.sh and install.sh!"
 PY
 echo "PASS 15: anti-drift validators, --help without root, and non-root guards verified"
+
+# Test 16: ENABLE_UDP_GRO=0 skips ethtool, and IPv6-only default route fallback works
+: > "${LOG_FILE}"
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
+ENABLE_UDP_GRO="0" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+if grep -q '^ethtool ' "${LOG_FILE}"; then
+  echo "FAIL: ethtool ran when ENABLE_UDP_GRO=0" >&2
+  exit 1
+fi
+: > "${LOG_FILE}"
+MOCK_IPV6_ONLY_ROUTE="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q '^ethtool -K eth6 rx-udp-gro-forwarding on rx-gro-list off$' "${LOG_FILE}"
+echo "PASS 16: ENABLE_UDP_GRO=0 and IPv6-only netdev fallback work"
 
 echo "ALL TESTS PASSED"

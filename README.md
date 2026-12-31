@@ -27,7 +27,7 @@
 本项目借助 Tailnet 中一台常开的 Linux 主机（NAS / 软路由 / VPS）完成外部反射：**Tailscale 路由引流 + `nftables` DNAT/SNAT 折返**，全程保持 Surge 为唯一 VPN。
 
 - **实机验证**：Surge iOS `6.100.0` + Ubuntu `24.04.5 LTS`，**SideStore** 与 **BariStore** 均已稳定完成 IPA 安装/刷新（续期 7 天），刷新期间代理请求与回环并行不冲突。
-- **工程特性**：支持单/多设备（iPhone + iPad）、Exit Node 共存零冲突、单事务原子 `nftables` 更新、开机自动等待 `tailscaled` 就绪、内置 `ethtool` UDP GRO 转发加速、脱敏 `status` 诊断。
+- **工程特性**：支持单/多设备（iPhone + iPad）、Exit Node 共存零冲突、单事务原子 `nftables` 更新、开机自动等待与失败重试、内置 `ethtool` UDP GRO 转发加速、脱敏 `status` 诊断。
 
 <details>
 <summary><strong>点击展开：工作原理（为什么必须有一台 Linux 反射主机？）</strong></summary>
@@ -268,7 +268,7 @@ sudo ./install.sh --uninstall
 | --- | --- |
 | `surge-reflect.sh` | 核心反射脚本（单/多设备、原子 nftables、UDP GRO、`remove`、脱敏 `status`） |
 | `install.sh` | 一键安装 / 无残留更新 IP / `--uninstall` 卸载 |
-| `surge-reflect.service` | `systemd` 持久化服务单元 |
+| `surge-reflect.service` | `systemd` 持久化服务单元（含开机失败自动重试） |
 | `surge-reflect.sgmodule` | Surge 参数化模块（`#!arguments=policy:MyTailscale`） |
 | `SKILL.md` | 面向个人 AI 助理的标准部署与排障 Skill |
 | `tests/test_surge_reflect.sh` | 隔离单元测试套件（随 GitHub Actions CI 自动运行） |
