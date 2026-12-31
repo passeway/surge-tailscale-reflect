@@ -79,7 +79,7 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 - **Loopback succeeds, but refresh is very slow (1-2 min)**:
   - Usually caused by cross-border double-hop transfer of the signed `.ipa` or IPv4/IPv6 endpoint flapping. Recommend chaining the Tailscale policy via a same-region UDP-capable `underlying-proxy`, moving the reflector closer (LAN/domestic host), and enabling `ethtool -K <nic> rx-udp-gro-forwarding on rx-gro-list off`.
 - **Loopback succeeds, but downloads fail or stall**: separate Surge proxy/upstream issue, unrelated to the reflector.
-- **Known limits**: BariStore's probe reportedly fails across a remote reflector (`barismd/BariStore#91`). Advise the user not to uninstall LocalDevVPN if they still have it installed.
+- **BariStore note & fallback**: Both SideStore and BariStore are verified working with this setup (Surge iOS 6.100.0 + Ubuntu 24.04.5 LTS). Because BariStore probes ports aggressively (`barismd/BariStore#91`), keep reflector latency low (LAN/domestic host or a same-region UDP-capable `underlying-proxy`) so probing does not time out. Advise the user not to uninstall LocalDevVPN if they still have it installed.
 
 ## Rollback
 

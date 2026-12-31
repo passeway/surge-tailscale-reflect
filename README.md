@@ -4,7 +4,7 @@
 
 **用 Tailscale + Linux `nftables` 外部反射替代 Surge 移除的 `[IP Rewrite] reflect` 与 LocalDevVPN**
 
-让 Surge 始终保持 iOS 唯一 VPN，同时无感完成 SideStore / LiveContainer 等 `10.7.0.1` 回环刷新
+让 Surge 始终保持 iOS 唯一 VPN，同时无感完成 SideStore / BariStore 等 `10.7.0.1` 回环刷新
 
 [![CI](https://github.com/passeway/surge-tailscale-reflect/actions/workflows/ci.yml/badge.svg)](https://github.com/passeway/surge-tailscale-reflect/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/passeway/surge-tailscale-reflect?color=2ea44f)](https://github.com/passeway/surge-tailscale-reflect/releases)
@@ -26,7 +26,7 @@
 
 本项目借助 Tailnet 中一台常开的 Linux 主机（NAS / 软路由 / VPS）完成外部反射：**Tailscale 路由引流 + `nftables` DNAT/SNAT 折返**，全程保持 Surge 为唯一 VPN。
 
-- **实机验证**：Surge iOS `6.100.0` + Ubuntu `24.04.5 LTS`，**SideStore** 与 **iPadn / LiveContainer** 均已稳定刷新（续期 7 天），刷新期间代理请求与回环并行不冲突。
+- **实机验证**：Surge iOS `6.100.0` + Ubuntu `24.04.5 LTS`，**SideStore** 与 **BariStore** 均已稳定完成 IPA 安装/刷新（续期 7 天），刷新期间代理请求与回环并行不冲突。
 - **工程特性**：支持单/多设备（iPhone + iPad）、Exit Node 共存零冲突、单事务原子 `nftables` 更新、开机自动等待 `tailscaled` 就绪、内置 `ethtool` UDP GRO 转发加速、脱敏 `status` 诊断。
 
 <details>
@@ -229,9 +229,9 @@ IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve
 </details>
 
 <details>
-<summary><strong>4. 已知限制与兜底建议</strong></summary>
+<summary><strong>4. BariStore 说明与兜底建议</strong></summary>
 
-- BariStore 的探测据报无法通过远程反射（`barismd/BariStore#91`），本方案主要验证 SideStore / LiveContainer / iPadn。
+- **BariStore 实测可用**：早期社区曾反馈 BariStore 端口探测在远程反射下易超时（`barismd/BariStore#91`）；经本仓库实机验证，配合低延迟反射主机或给 Tailscale 策略挂**同区优质前置代理（`underlying-proxy`）**后，**BariStore 与 SideStore 均可稳定刷新**。
 - LocalDevVPN 已从 App Store 下架，已安装的设备请勿卸载或开启「卸载未使用的 App」，留作应急兜底。
 
 </details>
