@@ -21,6 +21,7 @@ REFLECT_IP="10.7.0.1"
 NFT_TABLE="surge_reflect"
 SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/99-surge-reflect.conf}"
 SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/surge-reflect.service}"
+LOCK_FILE="${LOCK_FILE:-/run/surge-reflect.lock}"
 TAILSCALE_WAIT_SECS="${TAILSCALE_WAIT_SECS:-15}"
 ENABLE_UDP_GRO="${ENABLE_UDP_GRO:-1}"
 
@@ -136,16 +137,18 @@ for r in routes:
   fi
 
   if command -v jq >/dev/null 2>&1; then
-    local jq_expr
+    local jq_expr jq_out
     if [[ "${scope}" == "self" ]]; then
       jq_expr="(.Self.${field} // [])[]"
     else
       jq_expr="(.${field} // [])[]"
     fi
-    printf '%s\n' "${json}" | jq -r "${jq_expr}" 2>/dev/null \
-      | awk -v ex="${exclude}" -v fd="${filter_defaults}" '
-          NF && $0 != ex && (fd != "1" || ($0 != "0.0.0.0/0" && $0 != "::/0")) { print }
-        '
+    jq_out="$(printf '%s\n' "${json}" | jq -r "${jq_expr}" 2>/dev/null)" || return 1
+    if [[ -n "${jq_out}" ]]; then
+      printf '%s\n' "${jq_out}" | awk -v ex="${exclude}" -v fd="${filter_defaults}" '
+        NF && $0 != ex && (fd != "1" || ($0 != "0.0.0.0/0" && $0 != "::/0")) { print }
+      '
+    fi
     return 0
   fi
 
@@ -195,7 +198,7 @@ read_primary_routes() {
   local json
   json="$(tailscale status --self --json 2>/dev/null || true)"
   [[ -n "${json}" ]] || return 0
-  extract_routes_json "${json}" "PrimaryRoutes" "self" "${exclude}" "1" || true
+  extract_routes_json "${json}" "PrimaryRoutes" "self" "${exclude}" "1"
 }
 
 # Read currently advertised subnet routes from local Tailscale prefs so
@@ -285,8 +288,27 @@ wait_for_host_ip() {
   return 1
 }
 
+acquire_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$(dirname "${LOCK_FILE}")" 2>/dev/null || true
+    exec 9>"${LOCK_FILE}"
+    if ! flock -w 10 9; then
+      echo "Failed to acquire lock (${LOCK_FILE}); another surge-reflect instance is running." >&2
+      exit 1
+    fi
+  fi
+}
+
+iface_exists() {
+  local iface="$1"
+  if ! command -v ip >/dev/null 2>&1; then
+    return 0
+  fi
+  ip link show dev "${iface}" >/dev/null 2>&1
+}
+
 show_status() {
-  local host_ip ios_ip_val ts_iface ip_fwd dev gro_state route_label="PENDING APPROVAL" r
+  local host_ip ios_ip_val ts_iface ts_iface_note="" ip_fwd dev gro_state route_label="PENDING APPROVAL" r
   local -a routes=()
   require_cmd tailscale
   require_cmd nft
@@ -294,8 +316,11 @@ show_status() {
   host_ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
   ios_ip_val="$(detect_ios_ip || true)"
   ts_iface="$(detect_ts_iface "${host_ip}")"
+  if ! iface_exists "${ts_iface}"; then
+    ts_iface_note=" (missing)"
+  fi
   ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown)"
-  mapfile -t routes < <(read_primary_routes)
+  mapfile -t routes < <(read_primary_routes 2>/dev/null || true)
   if (( ${#routes[@]} > 0 )); then
     for r in "${routes[@]}"; do
       if [[ "${r}" == "${REFLECT_IP}/32" ]]; then
@@ -314,7 +339,7 @@ show_status() {
 
   echo "=== Surge Tailscale Reflector Status ==="
   echo "Reflector IP : ${host_ip:-<offline>}"
-  echo "TS Interface : ${ts_iface}"
+  echo "TS Interface : ${ts_iface}${ts_iface_note}"
   echo "iOS IP(s)    : ${ios_ip_val:-<unset>}"
   echo "Reflect IP   : ${REFLECT_IP}/32"
   echo "Route Status : ${route_label}"
@@ -360,6 +385,7 @@ mapfile -t IOS_IPS <<< "${PARSED_IOS_IPS}"
 
 require_cmd tailscale
 require_cmd nft
+acquire_lock
 
 if [[ "${MODE}" == "remove" ]]; then
   HOST_IP_NOW="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
@@ -373,7 +399,14 @@ if [[ "${MODE}" == "remove" ]]; then
     done
   fi
   if [[ -n "${HOST_IP_NOW}" ]]; then
-    mapfile -t base < <(read_advertised_routes "${REFLECT_IP}/32")
+    BASE_ROUTES_RAW="$(read_advertised_routes "${REFLECT_IP}/32")" || {
+      echo "Failed to parse existing Tailscale routes; skipped route update to avoid clobbering routes." >&2
+      exit 1
+    }
+    base=()
+    if [[ -n "${BASE_ROUTES_RAW}" ]]; then
+      mapfile -t base <<< "${BASE_ROUTES_RAW}"
+    fi
     if (( ${#base[@]} > 0 )); then
       tailscale set --advertise-routes="$(join_routes "${base[@]}")"
     else
@@ -392,6 +425,10 @@ if [[ -z "${HOST_IP}" ]]; then
   exit 1
 fi
 TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP}")"
+if ! iface_exists "${TS_IFACE_RESOLVED}"; then
+  echo "Tailscale interface '${TS_IFACE_RESOLVED}' not found (check TS_IFACE or ensure tailscaled is not running in userspace-networking mode)." >&2
+  exit 1
+fi
 
 # 1. IPv4 forwarding, persisted across reboot
 printf 'net.ipv4.ip_forward = 1\n' > "${SYSCTL_FILE}"
@@ -402,7 +439,14 @@ apply_udp_gro
 
 # 3. Advertise 10.7.0.1/32 alongside existing advertised subnet routes.
 #    Approve it afterwards in the Tailscale admin console.
-mapfile -t base < <(read_advertised_routes "${REFLECT_IP}/32")
+BASE_ROUTES_RAW="$(read_advertised_routes "${REFLECT_IP}/32")" || {
+  echo "Failed to parse existing Tailscale routes; aborting to avoid clobbering routes." >&2
+  exit 1
+}
+base=()
+if [[ -n "${BASE_ROUTES_RAW}" ]]; then
+  mapfile -t base <<< "${BASE_ROUTES_RAW}"
+fi
 if (( ${#base[@]} > 0 )); then
   tailscale set --advertise-routes="$(join_routes "${base[@]}" "${REFLECT_IP}/32")"
 else

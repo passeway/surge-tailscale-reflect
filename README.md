@@ -258,6 +258,9 @@ sudo ./install.sh --uninstall
 
 随后在 Surge 停用模块（或还原配置），并在 Tailscale 后台取消 `10.7.0.1/32` 批准即可。
 
+> [!NOTE]
+> 卸载会删除 `/etc/sysctl.d/99-surge-reflect.conf`，但**不会在运行时强制把 `net.ipv4.ip_forward` 置为 `0`**，以免误断宿主机上 Docker、Exit Node 或其他路由服务的转发；若确认无其他服务依赖，重启主机或手动执行 `sudo sysctl -w net.ipv4.ip_forward=0` 即可关闭。
+
 <details>
 <summary><strong>仓库文件一览 & 手动清理命令</strong></summary>
 

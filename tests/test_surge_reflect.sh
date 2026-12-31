@@ -91,7 +91,16 @@ cat > "${MOCK_BIN}/ip" <<'EOF'
 if [[ "$1" == "-o" && "$2" == "route" ]]; then
   echo "1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2 uid 0"
 elif [[ "$1" == "-o" && "$2" == "-4" && "$3" == "addr" ]]; then
+  if [[ "${MOCK_IFACE_MISSING:-0}" == "1" ]]; then
+    exit 0
+  fi
   echo "4: ${MOCK_TS_IFACE_NAME:-tailscale0}    inet 100.64.0.10/32 scope global ${MOCK_TS_IFACE_NAME:-tailscale0}"
+elif [[ "$1" == "link" && "$2" == "show" && "$3" == "dev" ]]; then
+  if [[ "${MOCK_IFACE_MISSING:-0}" == "1" ]]; then
+    exit 1
+  fi
+  [[ "$4" == "${MOCK_TS_IFACE_NAME:-tailscale0}" ]]
+  exit $?
 fi
 EOF
 
@@ -127,6 +136,7 @@ export MOCK_IPT_STORE="${TMPDIR}/ipt.rules"
 export MOCK_SVC_ACTIVE="${TMPDIR}/svc.active"
 export SYSCTL_FILE="${SYSCTL_OUT}"
 export SERVICE_FILE="${SVC_FILE}"
+export LOCK_FILE="${TMPDIR}/surge-reflect.lock"
 export SKIP_ROOT_CHECK="1"
 export TAILSCALE_WAIT_SECS="3"
 
@@ -284,7 +294,7 @@ PATH="${NO_PY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.50.0/24,10.7.0.1/32$' "${LOG_FILE}"
 echo "PASS 10: pure awk fallback handles compact empty/single-line JSON & Exit Node filtering"
 
-# Test 11: Dynamic Tailscale interface detection + invalid TS_IFACE rejection
+# Test 11: Dynamic Tailscale interface detection, missing iface rejection, and invalid TS_IFACE rejection
 : > "${LOG_FILE}"
 : > "${MOCK_IPT_STORE}"
 MOCK_TS_IFACE_NAME="ts0" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
@@ -294,6 +304,68 @@ if TS_IFACE="ts0; id" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
   echo "FAIL: accepted invalid TS_IFACE" >&2
   exit 1
 fi
-echo "PASS 11: dynamic TS_IFACE detection and injection rejection work"
+if MOCK_IFACE_MISSING="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+  echo "FAIL: apply succeeded when Tailscale interface was missing" >&2
+  exit 1
+fi
+STATUS_MISSING="$(MOCK_IFACE_MISSING="1" "${SCRIPT}" status)"
+grep -q 'TS Interface : tailscale0 (missing)' <<< "${STATUS_MISSING}"
+echo "PASS 11: dynamic TS_IFACE detection, missing iface check, and injection rejection work"
+
+# Test 12: jq fallback propagates parse errors (falls back to PrimaryRoutes; aborts if both corrupted)
+JQ_ONLY_BIN="${TMPDIR}/jqonly"
+mkdir -p "${JQ_ONLY_BIN}"
+for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool flock mkdir dirname; do
+  tpath="$(command -v "${tool}" || true)"
+  [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${JQ_ONLY_BIN}/${tool}"
+done
+cat > "${JQ_ONLY_BIN}/jq" <<'EOF'
+#!/usr/bin/env bash
+input="$(cat)"
+if [[ "${input}" == *"{broken"* ]]; then
+  echo "parse error" >&2
+  exit 5
+fi
+if [[ "$*" == *".Self.PrimaryRoutes"* ]]; then
+  echo "192.168.99.0/24"
+fi
+EOF
+chmod +x "${JQ_ONLY_BIN}/jq"
+
+: > "${LOG_FILE}"
+export MOCK_TS_PREFS_JSON='{broken json'
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.99.0/24"]}}'
+PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q '^tailscale set --advertise-routes=192.168.99.0/24,10.7.0.1/32$' "${LOG_FILE}"
+
+: > "${LOG_FILE}"
+export MOCK_TS_PREFS_JSON='{broken json'
+export MOCK_TS_JSON='{broken status json'
+if PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+  echo "FAIL: jq fallback silently clobbered routes on corrupted JSON" >&2
+  exit 1
+fi
+if grep -q '^tailscale set ' "${LOG_FILE}"; then
+  echo "FAIL: called tailscale set after JSON parse failure" >&2
+  exit 1
+fi
+echo "PASS 12: jq fallback propagates errors, falls back safely, and never clobbers routes"
+
+# Test 13: Anti-drift contract check between surge-reflect.sh and install.sh validators
+python3 - "${SCRIPT}" "${INSTALLER}" <<'PY'
+import re, sys
+
+def extract_fn(path, name):
+    text = open(path, encoding="utf-8").read()
+    m = re.search(rf"^{name}\(\) \{{.*?^\}}", text, re.M | re.S)
+    assert m, f"{name} not found in {path}"
+    return m.group(0)
+
+s_path, i_path = sys.argv[1], sys.argv[2]
+for fn in ("validate_ipv4", "validate_ios_ip"):
+    a, b = extract_fn(s_path, fn), extract_fn(i_path, fn)
+    assert a == b, f"{fn} drifted between surge-reflect.sh and install.sh!"
+PY
+echo "PASS 13: validate_ipv4 and validate_ios_ip are identical across scripts"
 
 echo "ALL TESTS PASSED"

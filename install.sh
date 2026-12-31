@@ -94,6 +94,7 @@ if [[ "${ARG}" == "--uninstall" || "${ARG}" == "uninstall" ]]; then
     systemctl daemon-reload
   fi
   echo "Uninstalled surge-reflect.service and removed installed files."
+  echo "Note: runtime net.ipv4.ip_forward was intentionally left unchanged to avoid disrupting Docker/other routers."
   echo "Remember to revoke 10.7.0.1/32 in Tailscale Admin Console and disable the Surge rule/module."
   exit 0
 fi
