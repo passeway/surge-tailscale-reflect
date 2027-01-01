@@ -139,6 +139,13 @@ EOF
 cat > "${MOCK_BIN}/conntrack" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == "-L" && "$2" == "-d" && "$3" == "10.7.0.1" ]]; then
+  if [[ "${MOCK_CONNTRACK_FAIL:-0}" == "1" ]]; then
+    echo "conntrack v1.4.8 (conntrack-tools): Operation not permitted" >&2
+    exit 1
+  fi
+  if [[ "${MOCK_CONNTRACK_EMPTY:-0}" == "1" ]]; then
+    exit 0
+  fi
   echo "tcp 6 431999 ESTABLISHED src=100.64.1.2 dst=10.7.0.1"
   echo "tcp 6 431998 ESTABLISHED src=100.64.1.2 dst=10.7.0.1"
 fi
@@ -192,6 +199,11 @@ elif [[ "$1" == "restart" || "$1" == "start" ]]; then
     exit 1
   fi
   touch "${MOCK_SVC_ACTIVE}"
+elif [[ "$1" == "enable" ]]; then
+  if [[ "${MOCK_ENABLE_FAIL:-0}" == "1" ]]; then
+    echo "mock systemctl enable failure" >&2
+    exit 1
+  fi
 elif [[ "$1" == "disable" ]]; then
   rm -f "${MOCK_SVC_ACTIVE}"
 elif [[ "$1" == "--no-pager" && "$2" == "status" ]]; then
@@ -209,7 +221,7 @@ export MOCK_SVC_ACTIVE="${TMPDIR}/svc.active"
 export SYSCTL_FILE="${SYSCTL_OUT}"
 export SERVICE_FILE="${SVC_FILE}"
 export LOCK_FILE="${TMPDIR}/surge-reflect.lock"
-export STATE_FILE="${TMPDIR}/surge-reflect.state"
+export STATE_FILE="${TMPDIR}/surge-reflect/state"
 export SKIP_ROOT_CHECK="1"
 export TAILSCALE_WAIT_SECS="3"
 
@@ -350,7 +362,15 @@ unset MOCK_NFT_RULESET
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null,"Addrs":["203.0.113.99:41641"]}}'
 STATUS_PENDING="$("${SCRIPT}" status)"
 grep -q 'Route Status : PENDING APPROVAL' <<< "${STATUS_PENDING}"
-echo "PASS 9: status handles quoted unit env, masks Addrs, detects nft forward drop"
+STATUS_CT_FAIL="$(MOCK_CONNTRACK_FAIL="1" "${SCRIPT}" status)"
+grep -q 'Active flows : unavailable' <<< "${STATUS_CT_FAIL}"
+if grep -Eq '^0$' <<< "${STATUS_CT_FAIL}"; then
+  echo "FAIL: conntrack failure produced stray '0' line" >&2
+  exit 1
+fi
+STATUS_CT_EMPTY="$(MOCK_CONNTRACK_EMPTY="1" "${SCRIPT}" status)"
+grep -q 'Active flows : 0' <<< "${STATUS_CT_EMPTY}"
+echo "PASS 9: status handles quoted unit env, masks Addrs, detects nft forward drop, and conntrack edge cases"
 
 # Test 10: install.sh full lifecycle (reject bad IP, fresh install, update, restart failure diag, uninstall)
 INST_DIR="${TMPDIR}/inst"
@@ -591,20 +611,26 @@ grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -m co
 grep -q '^PENDING_ROUTE_REMOVE=10.7.0.1/32$' "${STATE_FILE}"
 PENDING_STATUS="$("${SCRIPT}" status)"
 grep -q 'Pending Clean: route 10.7.0.1/32' <<< "${PENDING_STATUS}"
-UNINST_PENDING="$(MOCK_TS_OFFLINE="1" "${INSTALLER}" --uninstall 2>&1)"
+if MOCK_TS_OFFLINE="1" "${INSTALLER}" --uninstall >/dev/null 2>&1; then
+  echo "FAIL: --uninstall exited 0 when route cleanup was incomplete (offline)" >&2
+  exit 1
+fi
+UNINST_PENDING="$(MOCK_TS_OFFLINE="1" "${INSTALLER}" --uninstall 2>&1 || true)"
 grep -q 'WARNING: tailscaled was offline or route withdrawal failed during uninstall; 10.7.0.1/32 is still advertised' <<< "${UNINST_PENDING}"
 grep -q 'route cleanup is INCOMPLETE' <<< "${UNINST_PENDING}"
 [[ -f "${STATE_FILE}" ]]
 
-# Legacy upgrade cleanup: pre-v1.3.1 state file with uncommented IPT_RULE is cleaned on apply
+# Legacy upgrade cleanup: pre-v1.3.1 state file with uncommented IPT_RULE is cleaned on apply and empty dir removed
 : > "${MOCK_IPT_STORE}"
 echo "-C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.77 -d 100.64.1.77 -j ACCEPT" >> "${MOCK_IPT_STORE}"
+mkdir -p "$(dirname "${STATE_FILE}")"
 printf 'NFT_OWNED=1\nIPT_RULE=FORWARD|tailscale0|100.64.1.77\n' > "${STATE_FILE}"
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 if grep -q '100.64.1.77' "${MOCK_IPT_STORE}"; then
   echo "FAIL: legacy uncommented rule from old state file was not cleaned on upgrade apply" >&2
   exit 1
 fi
+[[ ! -e "${STATE_FILE}" && ! -d "$(dirname "${STATE_FILE}")" ]]
 echo "PASS 17: kernel comment ownership survives SIGKILL/missing state, preserves user rules, and handles legacy upgrade"
 
 # Test 18: Partial failure rollback (fresh apply + update apply, iptables failure + tailscale set failure)
@@ -701,11 +727,16 @@ if grep -q '10.7.0.1/32' "${MOCK_TS_PREFS_FILE}"; then
   echo "FAIL: lingering 10.7.0.1/32 route was not withdrawn during --uninstall" >&2
   exit 1
 fi
-# 20b: When route withdrawal fails during --uninstall, report INCOMPLETE instead of claiming success
+# 20b: When route withdrawal fails during --uninstall, exit non-zero and report INCOMPLETE
 printf '%s\n' '{"AdvertiseRoutes":["192.168.50.0/24","10.7.0.1/32"]}' > "${MOCK_TS_PREFS_FILE}"
-UNINST_FAIL_OUT="$(MOCK_TS_SET_FAIL="1" "${INSTALLER}" --uninstall 2>&1)"
+if MOCK_TS_SET_FAIL="1" "${INSTALLER}" --uninstall >/dev/null 2>&1; then
+  echo "FAIL: --uninstall exited 0 when tailscale set failed" >&2
+  exit 1
+fi
+UNINST_FAIL_OUT="$(MOCK_TS_SET_FAIL="1" "${INSTALLER}" --uninstall 2>&1 || true)"
 grep -q 'route cleanup is INCOMPLETE' <<< "${UNINST_FAIL_OUT}"
 rm -f "${MOCK_TS_PREFS_FILE}" "${STATE_FILE}"
+rmdir "$(dirname "${STATE_FILE}")" 2>/dev/null || true
 unset MOCK_TS_PREFS_FILE
 
 # 20c: install.sh rejects self-IP BEFORE stopping active service, and rolls back failed restart to previous unit & script
@@ -737,6 +768,18 @@ grep -q 'ROLLBACK: restored previous script/unit and restarted surge-reflect.ser
 grep -q '^Environment=IOS_IP=100.64.1.2$' "${SERVICE_DST}"
 grep -q '^# sentinel-old-script$' "${BIN_DST}"
 [[ -f "${MOCK_SVC_ACTIVE}" ]]
-echo "PASS 20: --uninstall withdraws lingering routes (flags incomplete on failure) and failed updates restore previous service"
+
+# 20d: Failure during systemctl enable also rolls back previous script/unit and restarts service
+ENABLE_FAIL_OUT="$(MOCK_ENABLE_FAIL="1" "${INSTALLER}" "100.64.2.9" 2>&1 || true)"
+if MOCK_ENABLE_FAIL="1" "${INSTALLER}" "100.64.2.9" >/dev/null 2>&1; then
+  echo "FAIL: install.sh exited 0 when systemctl enable failed" >&2
+  exit 1
+fi
+grep -q 'ERROR: install/update failed during systemctl enable.' <<< "${ENABLE_FAIL_OUT}"
+grep -q 'ROLLBACK: restored previous script/unit and restarted surge-reflect.service.' <<< "${ENABLE_FAIL_OUT}"
+grep -q '^Environment=IOS_IP=100.64.1.2$' "${SERVICE_DST}"
+grep -q '^# sentinel-old-script$' "${BIN_DST}"
+[[ -f "${MOCK_SVC_ACTIVE}" ]]
+echo "PASS 20: --uninstall withdraws lingering routes (exits non-zero on failure) and failed updates restore previous service"
 
 echo "ALL TESTS PASSED"

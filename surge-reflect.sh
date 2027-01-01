@@ -23,7 +23,7 @@ IPT_COMMENT="surge-reflect"
 SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/99-surge-reflect.conf}"
 SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/surge-reflect.service}"
 LOCK_FILE="${LOCK_FILE:-/run/surge-reflect.lock}"
-STATE_FILE="${STATE_FILE:-/run/surge-reflect.state}"
+STATE_FILE="${STATE_FILE:-/var/lib/surge-reflect/state}"
 TAILSCALE_WAIT_SECS="${TAILSCALE_WAIT_SECS:-15}"
 ENABLE_UDP_GRO="${ENABLE_UDP_GRO:-1}"
 ALLOW_PRIMARY_ROUTES_FALLBACK="${ALLOW_PRIMARY_ROUTES_FALLBACK:-0}"
@@ -419,6 +419,15 @@ write_pending_route_state() {
   fi
 }
 
+remove_state_file() {
+  rm -f "${STATE_FILE}"
+  local state_dir
+  state_dir="$(dirname "${STATE_FILE}")"
+  if [[ "${state_dir}" == */surge-reflect ]]; then
+    rmdir "${state_dir}" 2>/dev/null || true
+  fi
+}
+
 # List iptables hairpin rules owned by this script (tagged with IPT_COMMENT)
 # as "chain|iface|ip" lines. Kernel comments remain authoritative even after SIGKILL.
 list_commented_ipt_rules() {
@@ -603,8 +612,14 @@ show_status() {
     fi
   fi
   if (( is_root == 1 )) && command -v conntrack >/dev/null 2>&1; then
-    local ct_count
-    ct_count="$(conntrack -L -d "${REFLECT_IP}" 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+    local ct_out ct_count="0"
+    if ct_out="$(conntrack -L -d "${REFLECT_IP}" 2>/dev/null)"; then
+      if [[ -n "${ct_out}" ]]; then
+        ct_count="$(printf '%s\n' "${ct_out}" | wc -l | tr -d ' ')"
+      fi
+    else
+      ct_count="unavailable"
+    fi
     echo "--- conntrack active flows (${REFLECT_IP}) ---"
     echo "Active flows : ${ct_count}"
   fi
@@ -671,7 +686,7 @@ if [[ "${MODE}" == "remove" ]]; then
       echo "WARNING: removed local rules, but failed to withdraw ${REFLECT_IP}/32 via tailscale set; retained pending cleanup marker at ${STATE_FILE}." >&2
       exit 1
     fi
-    rm -f "${STATE_FILE}"
+    remove_state_file
     echo "Removed ${NFT_TABLE} rules and ${REFLECT_IP}/32 advertisement."
   else
     write_pending_route_state "${REFLECT_IP}/32"
@@ -822,6 +837,6 @@ if (( ${#PREV_OWNED_IPT[@]} > 0 )); then
   done
 fi
 
-rm -f "${STATE_FILE}"
+remove_state_file
 
 nft list table ip "${NFT_TABLE}"

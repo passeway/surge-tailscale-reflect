@@ -14,7 +14,7 @@ BIN_DST="${BIN_DST:-/usr/local/sbin/surge-reflect.sh}"
 SERVICE_SRC="surge-reflect.service"
 SERVICE_DST="${SERVICE_DST:-/etc/systemd/system/surge-reflect.service}"
 SYSCTL_DST="${SYSCTL_DST:-/etc/sysctl.d/99-surge-reflect.conf}"
-STATE_FILE="${STATE_FILE:-/run/surge-reflect.state}"
+STATE_FILE="${STATE_FILE:-/var/lib/surge-reflect/state}"
 
 if (( $# > 1 )); then
   echo "Too many arguments. Pass multiple IPs comma-separated, e.g.: sudo $0 100.64.1.2,100.64.1.3" >&2
@@ -176,12 +176,18 @@ if [[ "${ARG}" == "--uninstall" || "${ARG}" == "uninstall" ]]; then
     echo "WARNING: ${REFLECT_IP}/32 may still be advertised in local Tailscale prefs; verify with 'tailscale debug prefs' and withdraw manually if needed." >&2
   else
     rm -f "${STATE_FILE}"
+    STATE_DIR="$(dirname "${STATE_FILE}")"
+    if [[ "${STATE_DIR}" == */surge-reflect ]]; then
+      rmdir "${STATE_DIR}" 2>/dev/null || true
+    fi
   fi
   if (( CLEANUP_INCOMPLETE == 1 )); then
-    echo "Removed surge-reflect.service and installed files, but route cleanup is INCOMPLETE (see WARNING above)."
-  else
-    echo "Uninstalled surge-reflect.service and removed installed files."
+    echo "Removed surge-reflect.service and installed files, but route cleanup is INCOMPLETE (see WARNING above)." >&2
+    echo "Note: runtime net.ipv4.ip_forward was intentionally left unchanged to avoid disrupting Docker/other routers."
+    echo "Remember to revoke 10.7.0.1/32 in Tailscale Admin Console and disable the Surge rule/module."
+    exit 1
   fi
+  echo "Uninstalled surge-reflect.service and removed installed files."
   echo "Note: runtime net.ipv4.ip_forward was intentionally left unchanged to avoid disrupting Docker/other routers."
   echo "Remember to revoke 10.7.0.1/32 in Tailscale Admin Console and disable the Surge rule/module."
   exit 0
@@ -262,34 +268,24 @@ if [[ -f "${SERVICE_DST}" ]]; then
   HAD_PREV_SVC=1
 fi
 
-# Stop any running instance BEFORE replacing the unit so ExecStop cleans up
-# the previous IOS_IP's rules cleanly (also ensures oneshot re-runs).
-if (( WAS_ACTIVE_BEFORE == 1 )); then
-  systemctl stop surge-reflect.service || true
-fi
-
-mkdir -p "$(dirname "${BIN_DST}")" "$(dirname "${SERVICE_DST}")"
-install -m 0755 surge-reflect.sh "${BIN_DST}"
-install -m 0644 "${TMP_SVC}" "${SERVICE_DST}"
-
-systemctl daemon-reload
-systemctl enable surge-reflect.service
-if ! systemctl restart surge-reflect.service; then
+rollback_install() {
+  local failed_step="$1"
+  echo "ERROR: install/update failed during ${failed_step}." >&2
   systemctl --no-pager status surge-reflect.service || true
   if (( HAD_PREV_BIN == 1 || HAD_PREV_SVC == 1 )); then
     if (( HAD_PREV_BIN == 1 )); then
-      install -m 0755 "${WORK_TMP}/prev.surge-reflect.sh" "${BIN_DST}"
+      install -m 0755 "${WORK_TMP}/prev.surge-reflect.sh" "${BIN_DST}" || true
     else
       rm -f "${BIN_DST}"
     fi
     if (( HAD_PREV_SVC == 1 )); then
-      install -m 0644 "${WORK_TMP}/prev.surge-reflect.service" "${SERVICE_DST}"
+      install -m 0644 "${WORK_TMP}/prev.surge-reflect.service" "${SERVICE_DST}" || true
     else
       rm -f "${SERVICE_DST}"
     fi
-    systemctl daemon-reload
+    systemctl daemon-reload 2>/dev/null || true
     if (( WAS_ACTIVE_BEFORE == 1 )); then
-      if systemctl restart surge-reflect.service; then
+      if systemctl restart surge-reflect.service 2>/dev/null; then
         echo "ROLLBACK: restored previous script/unit and restarted surge-reflect.service." >&2
       else
         echo "WARNING: restored previous script/unit, but failed to restart the previous service." >&2
@@ -299,6 +295,33 @@ if ! systemctl restart surge-reflect.service; then
     fi
   fi
   echo "Restart failed. Inspect logs with: journalctl -u surge-reflect.service -n 50 --no-pager" >&2
+}
+
+# Stop any running instance BEFORE replacing the unit so ExecStop cleans up
+# the previous IOS_IP's rules cleanly (also ensures oneshot re-runs).
+if (( WAS_ACTIVE_BEFORE == 1 )); then
+  systemctl stop surge-reflect.service || true
+fi
+
+mkdir -p "$(dirname "${BIN_DST}")" "$(dirname "${SERVICE_DST}")"
+if ! install -m 0755 surge-reflect.sh "${BIN_DST}"; then
+  rollback_install "installing script"
+  exit 1
+fi
+if ! install -m 0644 "${TMP_SVC}" "${SERVICE_DST}"; then
+  rollback_install "installing systemd unit"
+  exit 1
+fi
+if ! systemctl daemon-reload; then
+  rollback_install "systemctl daemon-reload"
+  exit 1
+fi
+if ! systemctl enable surge-reflect.service; then
+  rollback_install "systemctl enable"
+  exit 1
+fi
+if ! systemctl restart surge-reflect.service; then
+  rollback_install "systemctl restart"
   exit 1
 fi
 systemctl --no-pager status surge-reflect.service || true

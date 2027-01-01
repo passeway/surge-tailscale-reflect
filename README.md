@@ -281,7 +281,8 @@ sudo systemctl disable --now surge-reflect.service
 sudo rm -f /etc/systemd/system/surge-reflect.service \
   /usr/local/sbin/surge-reflect.sh \
   /etc/sysctl.d/99-surge-reflect.conf \
-  /run/surge-reflect.state
+  /var/lib/surge-reflect/state
+sudo rmdir /var/lib/surge-reflect 2>/dev/null || true
 sudo systemctl daemon-reload
 ```
 

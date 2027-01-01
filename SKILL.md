@@ -87,9 +87,9 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 sudo ./install.sh --uninstall
 ```
 
-(Or manually run `systemctl disable --now surge-reflect.service`, `sudo /usr/local/sbin/surge-reflect.sh remove`, remove `/etc/systemd/system/surge-reflect.service`, `/usr/local/sbin/surge-reflect.sh`, `/etc/sysctl.d/99-surge-reflect.conf`, `/run/surge-reflect.state`, and run `systemctl daemon-reload`.)
+(Or manually run `systemctl disable --now surge-reflect.service`, `sudo /usr/local/sbin/surge-reflect.sh remove`, remove `/etc/systemd/system/surge-reflect.service`, `/usr/local/sbin/surge-reflect.sh`, `/etc/sysctl.d/99-surge-reflect.conf`, `/var/lib/surge-reflect/state`, and run `systemctl daemon-reload`.)
 
-`ExecStop` (and `surge-reflect.sh remove`, which needs no `IOS_IP`) removes the `ip surge_reflect` nft table, cleans only `iptables` rules tagged with `--comment surge-reflect` (surviving `SIGKILL` and never touching untagged user rules), and restores previous approved advertised routes (recording a pending cleanup marker at `/run/surge-reflect.state` and warning if `tailscaled` is offline). `install.sh --uninstall` also detects and cleans orphaned kernel rules even if the service was already inactive/failed. Then disable `surge-reflect.sgmodule` (or revert the main profile edits) and revoke the `10.7.0.1/32` approval in the Tailscale admin console.
+`ExecStop` (and `surge-reflect.sh remove`, which needs no `IOS_IP`) removes the `ip surge_reflect` nft table, cleans only `iptables` rules tagged with `--comment surge-reflect` (surviving `SIGKILL` and never touching untagged user rules), and restores previous approved advertised routes (persisting a pending cleanup marker at `/var/lib/surge-reflect/state` across reboots and warning if `tailscaled` is offline). `install.sh --uninstall` also detects and cleans orphaned kernel rules or lingering routes even if the service was already inactive/failed, and exits non-zero if route cleanup could not complete. Then disable `surge-reflect.sgmodule` (or revert the main profile edits) and revoke the `10.7.0.1/32` approval in the Tailscale admin console.
 
 ## References
 
