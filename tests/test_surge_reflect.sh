@@ -79,6 +79,10 @@ if [[ "$1" == "-f" && "$2" == "-" ]]; then
   fi
   cat > "${MOCK_NFT_DUMP}"
 elif [[ "$1" == "delete" ]]; then
+  if [[ "${MOCK_NFT_DELETE_FAIL:-0}" == "1" ]]; then
+    echo "mock nft delete failure" >&2
+    exit 1
+  fi
   rm -f "${MOCK_NFT_DUMP}"
 elif [[ "$1" == "list" && "$2" == "ruleset" ]]; then
   printf '%s\n' "${MOCK_NFT_RULESET:-}"
@@ -268,7 +272,7 @@ echo "PASS 3: pending & HA routes preserved, deduplicated, and Exit Node default
 
 # Test 4: Malformed/empty/failed debug prefs MUST abort cleanly by default (never clobber pending/HA routes via PrimaryRoutes)
 : > "${LOG_FILE}"
-for bad_prefs in '{corrupted prefs json' '[]' '{"AdvertiseRoutes":"not-a-list"}' ''; do
+for bad_prefs in '{corrupted prefs json' '[]' '{"AdvertiseRoutes":"not-a-list"}' '{"AdvertiseRoutes":[123]}' ''; do
   export MOCK_TS_PREFS_JSON="${bad_prefs}"
   export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"]}}'
   if IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
@@ -476,7 +480,7 @@ else
   cat > "${JQ_ONLY_BIN}/jq" <<'EOF'
 #!/usr/bin/env bash
 input="$(cat)"
-if [[ "${input}" == *"{broken"* || "${input}" == *"not-a-list"* || "${input}" == "[]" ]]; then
+if [[ "${input}" == *"{broken"* || "${input}" == *"not-a-list"* || "${input}" == "[]" || "${input}" == *"[123]"* ]]; then
   echo "parse error" >&2
   exit 5
 fi
@@ -493,7 +497,7 @@ PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.99.0/24,10.7.0.1/32$' "${LOG_FILE}"
 
 : > "${LOG_FILE}"
-for bad_jq_prefs in '{broken json' '[]' '{"AdvertiseRoutes":"not-a-list"}'; do
+for bad_jq_prefs in '{broken json' '[]' '{"AdvertiseRoutes":"not-a-list"}' '{"AdvertiseRoutes":[123]}'; do
   export MOCK_TS_PREFS_JSON="${bad_jq_prefs}"
   export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.99.0/24"]}}'
   if PATH="${JQ_ONLY_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
@@ -617,7 +621,7 @@ if MOCK_TS_OFFLINE="1" "${INSTALLER}" --uninstall >/dev/null 2>&1; then
 fi
 UNINST_PENDING="$(MOCK_TS_OFFLINE="1" "${INSTALLER}" --uninstall 2>&1 || true)"
 grep -q 'WARNING: tailscaled was offline or route withdrawal failed during uninstall; 10.7.0.1/32 is still advertised' <<< "${UNINST_PENDING}"
-grep -q 'route cleanup is INCOMPLETE' <<< "${UNINST_PENDING}"
+grep -q 'cleanup is INCOMPLETE' <<< "${UNINST_PENDING}"
 [[ -f "${STATE_FILE}" ]]
 
 # Legacy upgrade cleanup: pre-v1.3.1 state file with uncommented IPT_RULE is cleaned on apply and empty dir removed
@@ -734,10 +738,35 @@ if MOCK_TS_SET_FAIL="1" "${INSTALLER}" --uninstall >/dev/null 2>&1; then
   exit 1
 fi
 UNINST_FAIL_OUT="$(MOCK_TS_SET_FAIL="1" "${INSTALLER}" --uninstall 2>&1 || true)"
-grep -q 'route cleanup is INCOMPLETE' <<< "${UNINST_FAIL_OUT}"
+grep -q 'cleanup is INCOMPLETE' <<< "${UNINST_FAIL_OUT}"
 rm -f "${MOCK_TS_PREFS_FILE}" "${STATE_FILE}"
 rmdir "$(dirname "${STATE_FILE}")" 2>/dev/null || true
 unset MOCK_TS_PREFS_FILE
+
+# 20b2: When nft delete fails during --uninstall, detect leftover kernel rules and exit non-zero
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null}}'
+IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+rm -f "${MOCK_SVC_ACTIVE}"
+if MOCK_NFT_DELETE_FAIL="1" "${INSTALLER}" --uninstall >/dev/null 2>&1; then
+  echo "FAIL: --uninstall exited 0 when nft delete failed" >&2
+  exit 1
+fi
+NFT_DEL_FAIL_OUT="$(MOCK_NFT_DELETE_FAIL="1" "${INSTALLER}" --uninstall 2>&1 || true)"
+grep -q 'WARNING: kernel nftables or iptables rules for surge-reflect still remain' <<< "${NFT_DEL_FAIL_OUT}"
+grep -q 'cleanup is INCOMPLETE' <<< "${NFT_DEL_FAIL_OUT}"
+rm -f "${MOCK_NFT_DUMP}"
+: > "${MOCK_IPT_STORE}"
+
+# 20b3: Fresh initial install cleans up newly written files when systemctl enable fails
+rm -f "${BIN_DST}" "${SERVICE_DST}" "${MOCK_SVC_ACTIVE}"
+FRESH_FAIL_OUT="$(MOCK_ENABLE_FAIL="1" "${INSTALLER}" "100.64.1.2" 2>&1 || true)"
+if MOCK_ENABLE_FAIL="1" "${INSTALLER}" "100.64.1.2" >/dev/null 2>&1; then
+  echo "FAIL: fresh install exited 0 when systemctl enable failed" >&2
+  exit 1
+fi
+grep -q 'ROLLBACK: removed newly installed script/unit files after failed initial install.' <<< "${FRESH_FAIL_OUT}"
+[[ ! -e "${BIN_DST}" && ! -e "${SERVICE_DST}" ]]
 
 # 20c: install.sh rejects self-IP BEFORE stopping active service, and rolls back failed restart to previous unit & script
 export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'

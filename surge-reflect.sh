@@ -159,11 +159,14 @@ try:
         routes = []
     if not isinstance(routes, list):
         sys.exit(1)
+    for r in routes:
+        if not isinstance(r, str):
+            sys.exit(1)
 except Exception:
     sys.exit(1)
 skip = {"0.0.0.0/0", "::/0"} if filter_def == "1" else set()
 for r in routes:
-    if isinstance(r, str) and r and r != exclude and r not in skip:
+    if r and r != exclude and r not in skip:
         print(r)
 ' "${field}" "${scope}" "${exclude}" "${filter_defaults}"
     return $?
@@ -172,9 +175,9 @@ for r in routes:
   if command -v jq >/dev/null 2>&1; then
     local jq_expr jq_out
     if [[ "${scope}" == "self" ]]; then
-      jq_expr="if type != \"object\" then error else (.Self // {}) | if type != \"object\" then error else (.${field} // []) | if type != \"array\" then error else .[] | strings end end end"
+      jq_expr="if type != \"object\" then error else (.Self // {}) | if type != \"object\" then error else (.${field} // []) | if type != \"array\" then error else .[] | if type != \"string\" then error else . end end end end"
     else
-      jq_expr="if type != \"object\" then error else (.${field} // []) | if type != \"array\" then error else .[] | strings end end"
+      jq_expr="if type != \"object\" then error else (.${field} // []) | if type != \"array\" then error else .[] | if type != \"string\" then error else . end end end"
     fi
     jq_out="$(printf '%s\n' "${json}" | jq -r "${jq_expr}" 2>/dev/null)" || return 1
     if [[ -n "${jq_out}" ]]; then
@@ -651,7 +654,11 @@ acquire_lock
 if [[ "${MODE}" == "remove" ]]; then
   read_state_file
   HOST_IP_NOW="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-  nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
+  if nft list table ip "${NFT_TABLE}" >/dev/null 2>&1; then
+    if ! nft delete table ip "${NFT_TABLE}" 2>/dev/null; then
+      echo "WARNING: failed to delete nftables table ip ${NFT_TABLE}." >&2
+    fi
+  fi
   # Always remove all iptables rules tagged with IPT_COMMENT (works without IOS_IP,
   # after SIGKILL, or when STATE_FILE is missing, and never touches untagged user rules).
   mapfile -t COMMENTED_IPT < <(list_commented_ipt_rules)

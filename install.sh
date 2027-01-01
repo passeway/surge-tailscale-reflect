@@ -118,7 +118,7 @@ route_is_advertised() {
   return 1
 }
 
-has_leftover_state() {
+has_kernel_leftover() {
   if command -v nft >/dev/null 2>&1 && nft list table ip surge_reflect >/dev/null 2>&1; then
     return 0
   fi
@@ -130,6 +130,13 @@ has_leftover_state() {
         return 0
       fi
     done
+  fi
+  return 1
+}
+
+has_leftover_state() {
+  if has_kernel_leftover; then
+    return 0
   fi
   if route_is_advertised; then
     return 0
@@ -181,8 +188,12 @@ if [[ "${ARG}" == "--uninstall" || "${ARG}" == "uninstall" ]]; then
       rmdir "${STATE_DIR}" 2>/dev/null || true
     fi
   fi
+  if (( CLEANUP_INCOMPLETE == 0 )) && has_kernel_leftover; then
+    CLEANUP_INCOMPLETE=1
+    echo "WARNING: kernel nftables or iptables rules for surge-reflect still remain after uninstall." >&2
+  fi
   if (( CLEANUP_INCOMPLETE == 1 )); then
-    echo "Removed surge-reflect.service and installed files, but route cleanup is INCOMPLETE (see WARNING above)." >&2
+    echo "Removed surge-reflect.service and installed files, but cleanup is INCOMPLETE (see WARNING above)." >&2
     echo "Note: runtime net.ipv4.ip_forward was intentionally left unchanged to avoid disrupting Docker/other routers."
     echo "Remember to revoke 10.7.0.1/32 in Tailscale Admin Console and disable the Surge rule/module."
     exit 1
@@ -293,6 +304,11 @@ rollback_install() {
     else
       echo "ROLLBACK: restored previous script/unit files." >&2
     fi
+  else
+    systemctl disable surge-reflect.service 2>/dev/null || true
+    rm -f "${BIN_DST}" "${SERVICE_DST}"
+    systemctl daemon-reload 2>/dev/null || true
+    echo "ROLLBACK: removed newly installed script/unit files after failed initial install." >&2
   fi
   echo "Restart failed. Inspect logs with: journalctl -u surge-reflect.service -n 50 --no-pager" >&2
 }
