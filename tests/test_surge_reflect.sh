@@ -88,11 +88,17 @@ echo "iptables $*" >> "${MOCK_LOG}"
 if [[ "$1" == "-S" && "$2" == "DOCKER-USER" ]]; then
   if [[ "${MOCK_DOCKER_USER:-0}" == "1" ]]; then
     echo "-N DOCKER-USER"
+    if [[ -f "${MOCK_IPT_STORE}" ]]; then
+      sed -n 's/^-C DOCKER-USER /-A DOCKER-USER /p' "${MOCK_IPT_STORE}"
+    fi
     exit 0
   fi
   exit 1
 elif [[ "$1" == "-S" ]]; then
   echo "-P FORWARD DROP"
+  if [[ -f "${MOCK_IPT_STORE}" ]]; then
+    sed -n 's/^-C FORWARD /-A FORWARD /p' "${MOCK_IPT_STORE}"
+  fi
 elif [[ "$1" == "-C" ]]; then
   grep -qxF -- "$*" "${MOCK_IPT_STORE}" 2>/dev/null
 elif [[ "$1" == "-I" ]]; then
@@ -210,7 +216,7 @@ grep -q '^add table ip surge_reflect$' "${MOCK_NFT_DUMP}"
 grep -q '^flush table ip surge_reflect$' "${MOCK_NFT_DUMP}"
 grep -q 'iifname "tailscale0" ip saddr 100.64.1.2 ip daddr 10.7.0.1 counter dnat to 100.64.1.2' "${MOCK_NFT_DUMP}"
 grep -q 'oifname "tailscale0" ip saddr 100.64.1.2 ip daddr 100.64.1.2 counter snat to 100.64.0.10' "${MOCK_NFT_DUMP}"
-grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
 grep -q '^ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off$' "${LOG_FILE}"
 grep -q '^net.ipv4.ip_forward = 1$' "${SYSCTL_OUT}"
 NFT_LINE="$(grep -n '^nft -f -$' "${LOG_FILE}" | head -n 1 | cut -d: -f1)"
@@ -261,14 +267,14 @@ IOS_IP="100.64.1.2, 100.64.1.3, 100.64.1.2" "${SCRIPT}" >/dev/null
 [[ "$(grep -c 'dnat to 100.64.1.2' "${MOCK_NFT_DUMP}")" -eq 1 ]]
 [[ "$(grep -c 'dnat to 100.64.1.3' "${MOCK_NFT_DUMP}")" -eq 1 ]]
 [[ "$(grep -c 'snat to 100.64.0.10' "${MOCK_NFT_DUMP}")" -eq 2 ]]
-grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
-grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
 
 : > "${LOG_FILE}"
 IOS_IP="100.64.1.2,100.64.1.3" "${SCRIPT}" remove >/dev/null
 grep -q '^nft delete table ip surge_reflect$' "${LOG_FILE}"
-grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
-grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
 grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24$' "${LOG_FILE}"
 echo "PASS 5: multi-device apply, dedup, and full remove work"
 
@@ -391,7 +397,7 @@ echo "PASS 11: sgmodule and systemd unit static checks passed"
 : > "${MOCK_IPT_STORE}"
 MOCK_TS_IFACE_NAME="ts0" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q 'iifname "ts0" ip saddr 100.64.1.2 ip daddr 10.7.0.1 counter dnat to 100.64.1.2' "${MOCK_NFT_DUMP}"
-grep -q '^iptables -I FORWARD 1 -i ts0 -o ts0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -I FORWARD 1 -i ts0 -o ts0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
 if TS_IFACE="ts0; id" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
   echo "FAIL: accepted invalid TS_IFACE" >&2
   exit 1
@@ -507,14 +513,14 @@ grep -q '^ethtool -K eth6 rx-udp-gro-forwarding on rx-gro-list off$' "${LOG_FILE
 : > "${LOG_FILE}"
 : > "${MOCK_IPT_STORE}"
 MOCK_DOCKER_USER="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
-grep -q '^iptables -I DOCKER-USER 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -I DOCKER-USER 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
 if grep -q '^iptables -I FORWARD 1 ' "${LOG_FILE}"; then
   echo "FAIL: inserted into FORWARD when DOCKER-USER was available" >&2
   exit 1
 fi
 : > "${LOG_FILE}"
 MOCK_DOCKER_USER="1" IOS_IP="100.64.1.2" "${SCRIPT}" remove >/dev/null
-grep -q '^iptables -D DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -D DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
 
 NO_ETHTOOL_BIN="${TMPDIR}/noethtool"
 mkdir -p "${NO_ETHTOOL_BIN}"
@@ -526,43 +532,47 @@ ETH_INFO="$(PATH="${NO_ETHTOOL_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" 2>&1 >/dev/
 grep -q 'INFO: ethtool not installed; skipping UDP GRO forwarding offload.' <<< "${ETH_INFO}"
 echo "PASS 16: UDP GRO toggle, IPv6 netdev, missing ethtool INFO, and DOCKER-USER hairpin work"
 
-# Test 17: State ownership preserves pre-existing user iptables rules, cleans custom iface even offline, and flags pending route
+# Test 17: Kernel comment ownership survives SIGKILL / missing state file, preserves untagged & other-comment user rules, cleans offline, and flags pending route
 : > "${LOG_FILE}"
 : > "${MOCK_IPT_STORE}"
 rm -f "${STATE_FILE}" "${MOCK_NFT_DUMP}"
 echo "-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT" >> "${MOCK_IPT_STORE}"
+echo "-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment user-custom -j ACCEPT" >> "${MOCK_IPT_STORE}"
 export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
 MOCK_TS_IFACE_NAME="ts-alt0" IOS_IP="100.64.1.2,100.64.1.9" "${SCRIPT}" >/dev/null
-grep -q '^TS_IFACE=ts-alt0$' "${STATE_FILE}"
-grep -q '^IPT_RULE=FORWARD|ts-alt0|100.64.1.2$' "${STATE_FILE}"
-if grep -q '100.64.1.9' "${STATE_FILE}"; then
-  echo "FAIL: recorded pre-existing user rule in STATE_FILE" >&2
-  exit 1
-fi
-# Idempotent re-apply must retain ownership of 100.64.1.2 and still not claim 100.64.1.9
-MOCK_TS_IFACE_NAME="ts-alt0" IOS_IP="100.64.1.2,100.64.1.9" "${SCRIPT}" >/dev/null
-grep -q '^IPT_RULE=FORWARD|ts-alt0|100.64.1.2$' "${STATE_FILE}"
-if grep -q '100.64.1.9' "${STATE_FILE}"; then
-  echo "FAIL: claimed pre-existing user rule on idempotent re-apply" >&2
-  exit 1
-fi
-# Offline remove must still clean ts-alt0 rule via STATE_FILE, preserve 100.64.1.9, warn, and record pending route
+grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT' "${MOCK_IPT_STORE}"
+grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment surge-reflect -j ACCEPT' "${MOCK_IPT_STORE}"
+
+# Simulate SIGKILL: delete STATE_FILE so only kernel comments remain, then run offline remove
+rm -f "${STATE_FILE}"
 : > "${LOG_FILE}"
-OFFLINE_WARN="$(MOCK_TS_OFFLINE="1" IOS_IP="100.64.1.2,100.64.1.9" "${SCRIPT}" remove 2>&1 || true)"
+OFFLINE_WARN="$(MOCK_TS_OFFLINE="1" IOS_IP="100.64.1.2" "${SCRIPT}" remove 2>&1 || true)"
 grep -q 'WARNING: removed surge_reflect and owned iptables rules, but tailscaled is offline' <<< "${OFFLINE_WARN}"
-grep -q '^iptables -D FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
-if grep -q '100.64.1.9' "${LOG_FILE}"; then
-  echo "FAIL: remove touched pre-existing user rule 100.64.1.9" >&2
+grep -q '^iptables -D FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
+grep -q '^iptables -D FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
+if grep -q 'surge-reflect' "${MOCK_IPT_STORE}"; then
+  echo "FAIL: commented surge-reflect rules remained after offline remove without state file" >&2
   exit 1
 fi
 grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT' "${MOCK_IPT_STORE}"
+grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment user-custom -j ACCEPT' "${MOCK_IPT_STORE}"
 grep -q '^PENDING_ROUTE_REMOVE=10.7.0.1/32$' "${STATE_FILE}"
 PENDING_STATUS="$("${SCRIPT}" status)"
 grep -q 'Pending Clean: route 10.7.0.1/32' <<< "${PENDING_STATUS}"
 UNINST_PENDING="$("${INSTALLER}" --uninstall 2>&1)"
 grep -q 'WARNING: tailscaled was offline during uninstall; 10.7.0.1/32 is still advertised' <<< "${UNINST_PENDING}"
 [[ -f "${STATE_FILE}" ]]
-echo "PASS 17: state ownership protects user rules, cleans custom iface offline, and surfaces pending route cleanup"
+
+# Legacy upgrade cleanup: pre-v1.3.1 state file with uncommented IPT_RULE is cleaned on apply
+: > "${MOCK_IPT_STORE}"
+echo "-C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.77 -d 100.64.1.77 -j ACCEPT" >> "${MOCK_IPT_STORE}"
+printf 'NFT_OWNED=1\nIPT_RULE=FORWARD|tailscale0|100.64.1.77\n' > "${STATE_FILE}"
+IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+if grep -q '100.64.1.77' "${MOCK_IPT_STORE}"; then
+  echo "FAIL: legacy uncommented rule from old state file was not cleaned on upgrade apply" >&2
+  exit 1
+fi
+echo "PASS 17: kernel comment ownership survives SIGKILL/missing state, preserves user rules, and handles legacy upgrade"
 
 # Test 18: Partial failure rollback (fresh apply + update apply, iptables failure + tailscale set failure)
 : > "${LOG_FILE}"
@@ -600,12 +610,11 @@ if grep -q '100.64.1.8' "${MOCK_NFT_DUMP}"; then
   echo "FAIL: rolled-back nft table still contained failed IP 100.64.1.8" >&2
   exit 1
 fi
-grep -qxF -- '-C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT' "${MOCK_IPT_STORE}"
+grep -qxF -- '-C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT' "${MOCK_IPT_STORE}"
 if grep -q '100.64.1.8' "${MOCK_IPT_STORE}"; then
   echo "FAIL: rolled-back iptables still contained failed IP 100.64.1.8" >&2
   exit 1
 fi
-grep -q '^IPT_RULE=FORWARD|tailscale0|100.64.1.2$' "${STATE_FILE}"
 echo "PASS 18: partial apply failures safely roll back nft/iptables and preserve prior service & ip_forward"
 
 echo "ALL TESTS PASSED"

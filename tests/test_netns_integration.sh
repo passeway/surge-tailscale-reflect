@@ -130,55 +130,62 @@ NFT_OUT="$(run_ns nft list table ip surge_reflect)"
 grep -q 'iifname "tailscale0" ip saddr 100.64.1.2 ip daddr 10.7.0.1 counter packets 0 bytes 0 dnat to 100.64.1.2' <<< "${NFT_OUT}"
 grep -q 'iifname "tailscale0" ip saddr 100.64.1.3 ip daddr 10.7.0.1 counter packets 0 bytes 0 dnat to 100.64.1.3' <<< "${NFT_OUT}"
 grep -q 'oifname "tailscale0" ip saddr 100.64.1.2 ip daddr 100.64.1.2 counter packets 0 bytes 0 snat to 100.64.0.10' <<< "${NFT_OUT}"
-run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
-run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -j ACCEPT
+run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT
+run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.3 -d 100.64.1.3 -m comment --comment surge-reflect -j ACCEPT
 [[ "$(run_ns sysctl -n net.ipv4.ip_forward)" == "1" ]]
 
-# Idempotent re-apply must not duplicate iptables rules and must preserve ownership
+# Idempotent re-apply must not duplicate commented iptables rules
 run_script IOS_IP="100.64.1.2,100.64.1.3" >/dev/null
 RULE_COUNT="$(run_ns iptables -S FORWARD | awk '
   index($0, "-s 100.64.1.2/32") && index($0, "-d 100.64.1.2/32") &&
-  index($0, "-i tailscale0") && index($0, "-o tailscale0") && index($0, "-j ACCEPT") { c++ }
+  index($0, "-i tailscale0") && index($0, "-o tailscale0") &&
+  index($0, "surge-reflect") && index($0, "-j ACCEPT") { c++ }
   END { print c + 0 }
 ')"
 [[ "${RULE_COUNT}" -eq 1 ]]
-grep -q '^IPT_RULE=FORWARD|tailscale0|100.64.1.2$' "${TMPDIR}/surge-reflect.state"
-echo "PASS NETNS 1: real nftables atomic load, FORWARD DROP hairpin, and idempotent re-apply work"
+echo "PASS NETNS 1: real nftables atomic load, commented FORWARD DROP hairpin, and idempotency work"
 
-# Netns Test 2: Preserve pre-existing user iptables rule while cleaning owned rules
+# Netns Test 2: Preserve pre-existing untagged & custom-comment user iptables rules on remove
 run_script_mode remove IOS_IP="100.64.1.2,100.64.1.3" >/dev/null
 if run_ns nft list table ip surge_reflect >/dev/null 2>&1; then
   echo "FAIL: nft table still exists after remove" >&2
   exit 1
 fi
 run_ns iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT
+run_ns iptables -I FORWARD 1 -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment user-custom -j ACCEPT
 run_script IOS_IP="100.64.1.2,100.64.1.9" >/dev/null
 run_script_mode remove IOS_IP="100.64.1.2,100.64.1.9" >/dev/null
-if run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT 2>/dev/null; then
+if run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: owned FORWARD rule 100.64.1.2 was not removed" >&2
   exit 1
 fi
+if run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
+  echo "FAIL: owned FORWARD rule 100.64.1.9 was not removed" >&2
+  exit 1
+fi
 run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT
+run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment user-custom -j ACCEPT
 run_ns iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT
-echo "PASS NETNS 2: pre-existing user iptables rules are preserved on remove"
+run_ns iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.9 -d 100.64.1.9 -m comment --comment user-custom -j ACCEPT
+echo "PASS NETNS 2: pre-existing untagged & custom-comment user rules are preserved on remove"
 
 # Netns Test 3: Real DOCKER-USER chain preference + stale rule cleanup on IOS_IP change
 run_ns iptables -N DOCKER-USER
 run_script IOS_IP="100.64.1.2" >/dev/null
-run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
-if run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT 2>/dev/null; then
+run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT
+if run_ns iptables -C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: inserted into FORWARD when DOCKER-USER existed" >&2
   exit 1
 fi
 # Switch IOS_IP without calling remove first: stale 100.64.1.2 rule must be cleaned
 run_script IOS_IP="100.64.1.5" >/dev/null
-run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.5 -d 100.64.1.5 -j ACCEPT
-if run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT 2>/dev/null; then
+run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.5 -d 100.64.1.5 -m comment --comment surge-reflect -j ACCEPT
+if run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: stale DOCKER-USER rule 100.64.1.2 was not cleaned on IOS_IP update" >&2
   exit 1
 fi
 run_script_mode remove IOS_IP="100.64.1.5" >/dev/null
-if run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.5 -d 100.64.1.5 -j ACCEPT 2>/dev/null; then
+if run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.5 -d 100.64.1.5 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: DOCKER-USER rule 100.64.1.5 remained after remove" >&2
   exit 1
 fi
@@ -190,7 +197,7 @@ run_ns ip addr add 100.64.0.10/32 dev ts-custom0
 run_script IOS_IP="100.64.1.2" >/dev/null
 NFT_CUSTOM="$(run_ns nft list table ip surge_reflect)"
 grep -q 'iifname "ts-custom0"' <<< "${NFT_CUSTOM}"
-run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
+run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT
 
 OFFLINE_MSG="$(run_script_mode remove MOCK_TS_OFFLINE=1 IOS_IP="100.64.1.2" 2>&1)"
 grep -q 'WARNING: removed surge_reflect and owned iptables rules, but tailscaled is offline' <<< "${OFFLINE_MSG}"
@@ -198,7 +205,7 @@ if run_ns nft list table ip surge_reflect >/dev/null 2>&1; then
   echo "FAIL: nft table remained after offline remove" >&2
   exit 1
 fi
-if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT 2>/dev/null; then
+if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: ts-custom0 rule remained after offline remove" >&2
   exit 1
 fi
@@ -219,7 +226,7 @@ if run_ns nft list table ip surge_reflect >/dev/null 2>&1; then
   echo "FAIL: nft table leaked after failed fresh apply" >&2
   exit 1
 fi
-if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT 2>/dev/null; then
+if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: iptables rule leaked after failed fresh apply" >&2
   exit 1
 fi
@@ -239,11 +246,35 @@ if grep -q '100.64.1.8' <<< "${RESTORED_NFT}"; then
   echo "FAIL: failed IP 100.64.1.8 remained in restored nft table" >&2
   exit 1
 fi
-run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
-if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.8 -d 100.64.1.8 -j ACCEPT 2>/dev/null; then
+run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT
+if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.8 -d 100.64.1.8 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: failed IP 100.64.1.8 remained in DOCKER-USER after rollback" >&2
   exit 1
 fi
 echo "PASS NETNS 6: failed update restores previous real nftables table and preserves active service"
+
+# Netns Test 7: SIGKILL orphan recovery (missing state file + commented orphans in DOCKER-USER/FORWARD)
+run_ns iptables -I DOCKER-USER 1 -i tailscale0 -o tailscale0 -s 100.64.9.9 -d 100.64.9.9 -m comment --comment surge-reflect -j ACCEPT
+run_ns iptables -I FORWARD 1 -i ts-custom0 -o ts-custom0 -s 100.64.9.8 -d 100.64.9.8 -m comment --comment surge-reflect -j ACCEPT
+run_ns iptables -I DOCKER-USER 1 -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
+rm -f "${TMPDIR}/surge-reflect.state"
+run_script IOS_IP="100.64.1.2" >/dev/null
+if run_ns iptables -C DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.9.9 -d 100.64.9.9 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
+  echo "FAIL: SIGKILL orphan in DOCKER-USER was not cleaned on apply" >&2
+  exit 1
+fi
+if run_ns iptables -C FORWARD -i ts-custom0 -o ts-custom0 -s 100.64.9.8 -d 100.64.9.8 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
+  echo "FAIL: SIGKILL orphan in FORWARD was not cleaned on apply" >&2
+  exit 1
+fi
+rm -f "${TMPDIR}/surge-reflect.state"
+run_script_mode remove MOCK_TS_OFFLINE=1 IOS_IP="100.64.1.2" >/dev/null 2>&1
+if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
+  echo "FAIL: commented rule remained after offline remove without state file" >&2
+  exit 1
+fi
+run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
+run_ns iptables -D DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
+echo "PASS NETNS 7: SIGKILL orphans are cleaned without state file while untagged user rules stay intact"
 
 echo "ALL NETNS INTEGRATION TESTS PASSED"

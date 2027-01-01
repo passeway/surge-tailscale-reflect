@@ -19,6 +19,7 @@ set -euo pipefail
 
 REFLECT_IP="10.7.0.1"
 NFT_TABLE="surge_reflect"
+IPT_COMMENT="surge-reflect"
 SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/99-surge-reflect.conf}"
 SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/surge-reflect.service}"
 LOCK_FILE="${LOCK_FILE:-/run/surge-reflect.lock}"
@@ -360,14 +361,12 @@ in_array() {
 }
 
 STATE_LOADED=0
-STATE_TS_IFACE=""
 STATE_NFT_OWNED=0
 STATE_PENDING_ROUTE=""
 STATE_IPT_RULES=()
 
 read_state_file() {
   STATE_LOADED=0
-  STATE_TS_IFACE=""
   STATE_NFT_OWNED=0
   STATE_PENDING_ROUTE=""
   STATE_IPT_RULES=()
@@ -380,11 +379,6 @@ read_state_file() {
     key="${line%%=*}"
     val="${line#*=}"
     case "${key}" in
-      TS_IFACE)
-        if validate_iface "${val}"; then
-          STATE_TS_IFACE="${val}"
-        fi
-        ;;
       NFT_OWNED)
         [[ "${val}" == "1" ]] && STATE_NFT_OWNED=1
         ;;
@@ -438,15 +432,57 @@ write_state_file() {
   fi
 }
 
+# List iptables hairpin rules owned by this script (tagged with IPT_COMMENT)
+# as "chain|iface|ip" lines. Kernel comments remain authoritative even after SIGKILL.
+list_commented_ipt_rules() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  local chain rules
+  for chain in DOCKER-USER FORWARD; do
+    rules="$(iptables -S "${chain}" 2>/dev/null || true)"
+    [[ -n "${rules}" ]] || continue
+    awk -v ch="${chain}" -v tag="${IPT_COMMENT}" '
+      $1 == "-A" && $2 == ch {
+        in_if = ""; out_if = ""; src = ""; dst = ""; cmt = ""; tgt = ""
+        for (i = 3; i <= NF; i++) {
+          if ($i == "-i" && i < NF) { in_if = $(++i) }
+          else if ($i == "-o" && i < NF) { out_if = $(++i) }
+          else if ($i == "-s" && i < NF) { src = $(++i) }
+          else if ($i == "-d" && i < NF) { dst = $(++i) }
+          else if ($i == "--comment" && i < NF) { cmt = $(++i) }
+          else if ($i == "-j" && i < NF) { tgt = $(++i) }
+        }
+        gsub(/^"|"$/, "", cmt)
+        sub(/\/32$/, "", src)
+        sub(/\/32$/, "", dst)
+        if (cmt == tag && tgt == "ACCEPT" && in_if != "" && in_if == out_if && src != "" && src == dst) {
+          print ch "|" in_if "|" src
+        }
+      }
+    ' <<< "${rules}"
+  done
+}
+
 delete_ipt_rule_spec() {
   local spec="$1"
-  local mode="${2:-all}"    # "all" or "once"
+  local mode="${2:-all}"          # "all" or "once"
+  local style="${3:-commented}"   # "commented" or "legacy"
   local chain iface ip
   IFS='|' read -r chain iface ip <<< "${spec}"
   [[ "${chain}" == "DOCKER-USER" || "${chain}" == "FORWARD" ]] || return 0
   validate_iface "${iface}" || return 0
   validate_ipv4 "${ip}" || return 0
   command -v iptables >/dev/null 2>&1 || return 0
+
+  if [[ "${style}" == "commented" ]]; then
+    if [[ "${mode}" == "once" ]]; then
+      iptables -D "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -m comment --comment "${IPT_COMMENT}" -j ACCEPT 2>/dev/null || true
+      return 0
+    fi
+    while iptables -C "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -m comment --comment "${IPT_COMMENT}" -j ACCEPT 2>/dev/null; do
+      iptables -D "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -m comment --comment "${IPT_COMMENT}" -j ACCEPT 2>/dev/null || break
+    done
+    return 0
+  fi
 
   if [[ "${mode}" == "once" ]]; then
     iptables -D "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || true
@@ -624,25 +660,21 @@ acquire_lock
 if [[ "${MODE}" == "remove" ]]; then
   read_state_file
   HOST_IP_NOW="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-  if [[ -n "${STATE_TS_IFACE}" && -z "${TS_IFACE:-}" ]]; then
-    TS_IFACE_RESOLVED="${STATE_TS_IFACE}"
-  else
-    TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP_NOW}")"
-  fi
   if (( STATE_LOADED == 0 || STATE_NFT_OWNED == 1 )); then
     nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
   fi
-  if (( STATE_LOADED == 1 )); then
-    if (( ${#STATE_IPT_RULES[@]} > 0 )); then
-      for rule in "${STATE_IPT_RULES[@]}"; do
-        delete_ipt_rule_spec "${rule}" "all"
-      done
-    fi
-  elif command -v iptables >/dev/null 2>&1; then
-    for ip in "${IOS_IPS[@]}"; do
-      for chain in DOCKER-USER FORWARD; do
-        delete_ipt_rule_spec "${chain}|${TS_IFACE_RESOLVED}|${ip}" "all"
-      done
+  # Always remove all iptables rules tagged with IPT_COMMENT (works even after SIGKILL
+  # or when STATE_FILE is missing, and never touches untagged user rules).
+  mapfile -t COMMENTED_IPT < <(list_commented_ipt_rules)
+  if (( ${#COMMENTED_IPT[@]} > 0 )); then
+    for rule in "${COMMENTED_IPT[@]}"; do
+      delete_ipt_rule_spec "${rule}" "all" "commented"
+    done
+  fi
+  # Clean up any legacy uncommented rules recorded by pre-v1.3.1 state files.
+  if (( ${#STATE_IPT_RULES[@]} > 0 )); then
+    for rule in "${STATE_IPT_RULES[@]}"; do
+      delete_ipt_rule_spec "${rule}" "all" "legacy"
     done
   fi
   if [[ -n "${HOST_IP_NOW}" ]]; then
@@ -744,10 +776,10 @@ if ! {
 fi
 NFT_MUTATED=1
 
-# 4. Allow hairpin through Docker/iptables firewalls:
-#    Prefer DOCKER-USER when present (preserved across Docker reloads);
-#    otherwise insert into FORWARD when its default policy is DROP.
-OWNED_IPT=()
+# 4. Allow hairpin through Docker/iptables firewalls using IPT_COMMENT so ownership
+#    lives in the kernel itself (survives SIGKILL and missing state files, and never
+#    touches untagged user rules). Prefer DOCKER-USER when present; else FORWARD DROP.
+DESIRED_IPT=()
 IPT_TARGET_CHAIN=""
 if command -v iptables >/dev/null 2>&1; then
   if iptables -S DOCKER-USER >/dev/null 2>&1; then
@@ -763,17 +795,13 @@ fi
 if [[ -n "${IPT_TARGET_CHAIN}" ]]; then
   for ip in "${IOS_IPS[@]}"; do
     rule_spec="${IPT_TARGET_CHAIN}|${TS_IFACE_RESOLVED}|${ip}"
-    if iptables -C "${IPT_TARGET_CHAIN}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; then
-      if (( ${#PREV_OWNED_IPT[@]} > 0 )) && in_array "${rule_spec}" "${PREV_OWNED_IPT[@]}"; then
-        OWNED_IPT+=("${rule_spec}")
-      fi
-    else
-      if ! iptables -I "${IPT_TARGET_CHAIN}" 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT; then
+    DESIRED_IPT+=("${rule_spec}")
+    if ! iptables -C "${IPT_TARGET_CHAIN}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -m comment --comment "${IPT_COMMENT}" -j ACCEPT 2>/dev/null; then
+      if ! iptables -I "${IPT_TARGET_CHAIN}" 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -m comment --comment "${IPT_COMMENT}" -j ACCEPT; then
         rollback_apply "iptables hairpin setup (${IPT_TARGET_CHAIN})"
         exit 1
       fi
       NEW_ADDED_IPT+=("${rule_spec}")
-      OWNED_IPT+=("${rule_spec}")
     fi
   done
 fi
@@ -790,20 +818,22 @@ if ! tailscale set --advertise-routes="${TARGET_ROUTES}"; then
   exit 1
 fi
 
-# 6. Remove any stale iptables rules owned by a previous apply (e.g. changed IOS_IP or TS_IFACE)
-#    and persist the new ownership state atomically.
-if (( ${#PREV_OWNED_IPT[@]} > 0 )); then
-  for old_rule in "${PREV_OWNED_IPT[@]}"; do
-    if (( ${#OWNED_IPT[@]} == 0 )) || ! in_array "${old_rule}" "${OWNED_IPT[@]}"; then
-      delete_ipt_rule_spec "${old_rule}" "all"
+# 6. Remove any stale commented rules (changed IOS_IP/TS_IFACE or SIGKILL orphans)
+#    plus any legacy uncommented rules from pre-v1.3.1 state files, then persist state.
+mapfile -t EXISTING_COMMENTED_IPT < <(list_commented_ipt_rules)
+if (( ${#EXISTING_COMMENTED_IPT[@]} > 0 )); then
+  for old_rule in "${EXISTING_COMMENTED_IPT[@]}"; do
+    if (( ${#DESIRED_IPT[@]} == 0 )) || ! in_array "${old_rule}" "${DESIRED_IPT[@]}"; then
+      delete_ipt_rule_spec "${old_rule}" "all" "commented"
     fi
   done
 fi
-
-if (( ${#OWNED_IPT[@]} > 0 )); then
-  write_state_file "${TS_IFACE_RESOLVED}" "1" "" "${OWNED_IPT[@]}"
-else
-  write_state_file "${TS_IFACE_RESOLVED}" "1" ""
+if (( ${#PREV_OWNED_IPT[@]} > 0 )); then
+  for old_rule in "${PREV_OWNED_IPT[@]}"; do
+    delete_ipt_rule_spec "${old_rule}" "all" "legacy"
+  done
 fi
+
+write_state_file "${TS_IFACE_RESOLVED}" "1" ""
 
 nft list table ip "${NFT_TABLE}"
