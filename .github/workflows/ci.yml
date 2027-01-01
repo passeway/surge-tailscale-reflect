@@ -16,12 +16,21 @@ jobs:
           bash -n surge-reflect.sh
           bash -n install.sh
           bash -n tests/test_surge_reflect.sh
+          bash -n tests/test_netns_integration.sh
 
       - name: Run ShellCheck
-        run: shellcheck surge-reflect.sh install.sh tests/test_surge_reflect.sh
+        run: shellcheck surge-reflect.sh install.sh tests/test_surge_reflect.sh tests/test_netns_integration.sh
 
       - name: Run isolated unit tests
         run: bash tests/test_surge_reflect.sh
+
+      - name: Run netns kernel integration tests
+        run: |
+          if ! command -v nft >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y nftables
+          fi
+          sudo bash tests/test_netns_integration.sh --require-root
 
       - name: Verify README asset references
         run: |

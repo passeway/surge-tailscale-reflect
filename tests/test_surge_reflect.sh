@@ -43,6 +43,11 @@ elif [[ "$1" == "debug" && "$2" == "prefs" ]]; then
   fi
 elif [[ "$1" == "status" ]]; then
   printf '%s\n' "${MOCK_TS_JSON}"
+elif [[ "$1" == "set" ]]; then
+  if [[ "${MOCK_TS_SET_FAIL:-0}" == "1" ]]; then
+    echo "mock tailscale set failure" >&2
+    exit 1
+  fi
 fi
 EOF
 
@@ -50,11 +55,22 @@ cat > "${MOCK_BIN}/nft" <<'EOF'
 #!/usr/bin/env bash
 echo "nft $*" >> "${MOCK_LOG}"
 if [[ "$1" == "-f" && "$2" == "-" ]]; then
+  if [[ "${MOCK_NFT_FAIL:-0}" == "1" ]]; then
+    cat >/dev/null
+    echo "mock nft failure" >&2
+    exit 1
+  fi
   cat > "${MOCK_NFT_DUMP}"
+elif [[ "$1" == "delete" ]]; then
+  rm -f "${MOCK_NFT_DUMP}"
 elif [[ "$1" == "list" && "$2" == "ruleset" ]]; then
   printf '%s\n' "${MOCK_NFT_RULESET:-}"
 elif [[ "$1" == "list" ]]; then
-  cat "${MOCK_NFT_DUMP}" 2>/dev/null || true
+  if [[ -s "${MOCK_NFT_DUMP}" ]]; then
+    cat "${MOCK_NFT_DUMP}"
+  else
+    exit 1
+  fi
 fi
 EOF
 
@@ -80,6 +96,10 @@ elif [[ "$1" == "-S" ]]; then
 elif [[ "$1" == "-C" ]]; then
   grep -qxF -- "$*" "${MOCK_IPT_STORE}" 2>/dev/null
 elif [[ "$1" == "-I" ]]; then
+  if [[ -n "${MOCK_IPT_FAIL_IP:-}" && "$*" == *"${MOCK_IPT_FAIL_IP}"* ]]; then
+    echo "mock iptables failure for ${MOCK_IPT_FAIL_IP}" >&2
+    exit 1
+  fi
   chain="$2"
   shift 3
   echo "-C ${chain} $*" >> "${MOCK_IPT_STORE}"
@@ -162,6 +182,7 @@ export MOCK_SVC_ACTIVE="${TMPDIR}/svc.active"
 export SYSCTL_FILE="${SYSCTL_OUT}"
 export SERVICE_FILE="${SVC_FILE}"
 export LOCK_FILE="${TMPDIR}/surge-reflect.lock"
+export STATE_FILE="${TMPDIR}/surge-reflect.state"
 export SKIP_ROOT_CHECK="1"
 export TAILSCALE_WAIT_SECS="3"
 
@@ -339,13 +360,18 @@ if MOCK_SYSTEMCTL_RESTART_FAIL="1" "${INSTALLER}" "100.64.2.9" >/dev/null 2>&1; 
 fi
 
 # Uninstall removes all installed artifacts and documents ip_forward behavior
+rm -f "${STATE_FILE}"
 mkdir -p "$(dirname "${SYSCTL_DST}")"
 touch "${SYSCTL_DST}"
 : > "${LOG_FILE}"
-UNINST_OUT="$("${INSTALLER}" --uninstall)"
+UNINST_OUT="$("${INSTALLER}" --uninstall 2>&1)"
 grep -q '^systemctl disable --now surge-reflect.service$' "${LOG_FILE}"
 grep -q 'net.ipv4.ip_forward was intentionally left unchanged' <<< "${UNINST_OUT}"
-[[ ! -e "${SERVICE_DST}" && ! -e "${BIN_DST}" && ! -e "${SYSCTL_DST}" ]]
+if grep -q 'WARNING: tailscaled was offline' <<< "${UNINST_OUT}"; then
+  echo "FAIL: clean uninstall emitted unexpected offline warning" >&2
+  exit 1
+fi
+[[ ! -e "${SERVICE_DST}" && ! -e "${BIN_DST}" && ! -e "${SYSCTL_DST}" && ! -e "${STATE_FILE}" ]]
 echo "PASS 10: install.sh lifecycle, restart failure diag, and --uninstall work"
 
 # Test 11: Static validation of sgmodule and systemd unit (including Restart=on-failure)
@@ -381,7 +407,7 @@ echo "PASS 12: dynamic TS_IFACE detection, missing iface check, and injection re
 # Test 13: jq fallback works when python3 is absent (uses real jq when available) and rejects malformed/non-array JSON
 JQ_ONLY_BIN="${TMPDIR}/jqonly"
 mkdir -p "${JQ_ONLY_BIN}"
-for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool flock mkdir dirname; do
+for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool flock mkdir dirname mktemp chmod mv rm; do
   tpath="$(command -v "${tool}" || true)"
   [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${JQ_ONLY_BIN}/${tool}"
 done
@@ -426,7 +452,7 @@ echo "PASS 13: jq fallback filters Exit Node routes and aborts on malformed/wron
 # Test 14: Fails cleanly when neither python3 nor jq is installed
 NO_JSON_BIN="${TMPDIR}/nojson"
 mkdir -p "${NO_JSON_BIN}"
-for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool flock mkdir dirname; do
+for tool in bash awk grep sed cat head tr tailscale nft sysctl iptables ip ethtool flock mkdir dirname mktemp chmod mv rm; do
   tpath="$(command -v "${tool}" || true)"
   [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${NO_JSON_BIN}/${tool}"
 done
@@ -491,12 +517,94 @@ grep -q '^iptables -D DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 1
 
 NO_ETHTOOL_BIN="${TMPDIR}/noethtool"
 mkdir -p "${NO_ETHTOOL_BIN}"
-for tool in bash awk grep sed cat head tr python3 tailscale nft sysctl iptables ip flock mkdir dirname; do
+for tool in bash awk grep sed cat head tr python3 tailscale nft sysctl iptables ip flock mkdir dirname mktemp chmod mv rm; do
   tpath="$(command -v "${tool}" || true)"
   [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${NO_ETHTOOL_BIN}/${tool}"
 done
 ETH_INFO="$(PATH="${NO_ETHTOOL_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" 2>&1 >/dev/null)"
 grep -q 'INFO: ethtool not installed; skipping UDP GRO forwarding offload.' <<< "${ETH_INFO}"
 echo "PASS 16: UDP GRO toggle, IPv6 netdev, missing ethtool INFO, and DOCKER-USER hairpin work"
+
+# Test 17: State ownership preserves pre-existing user iptables rules, cleans custom iface even offline, and flags pending route
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+rm -f "${STATE_FILE}" "${MOCK_NFT_DUMP}"
+echo "-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT" >> "${MOCK_IPT_STORE}"
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
+MOCK_TS_IFACE_NAME="ts-alt0" IOS_IP="100.64.1.2,100.64.1.9" "${SCRIPT}" >/dev/null
+grep -q '^TS_IFACE=ts-alt0$' "${STATE_FILE}"
+grep -q '^IPT_RULE=FORWARD|ts-alt0|100.64.1.2$' "${STATE_FILE}"
+if grep -q '100.64.1.9' "${STATE_FILE}"; then
+  echo "FAIL: recorded pre-existing user rule in STATE_FILE" >&2
+  exit 1
+fi
+# Idempotent re-apply must retain ownership of 100.64.1.2 and still not claim 100.64.1.9
+MOCK_TS_IFACE_NAME="ts-alt0" IOS_IP="100.64.1.2,100.64.1.9" "${SCRIPT}" >/dev/null
+grep -q '^IPT_RULE=FORWARD|ts-alt0|100.64.1.2$' "${STATE_FILE}"
+if grep -q '100.64.1.9' "${STATE_FILE}"; then
+  echo "FAIL: claimed pre-existing user rule on idempotent re-apply" >&2
+  exit 1
+fi
+# Offline remove must still clean ts-alt0 rule via STATE_FILE, preserve 100.64.1.9, warn, and record pending route
+: > "${LOG_FILE}"
+OFFLINE_WARN="$(MOCK_TS_OFFLINE="1" IOS_IP="100.64.1.2,100.64.1.9" "${SCRIPT}" remove 2>&1 || true)"
+grep -q 'WARNING: removed surge_reflect and owned iptables rules, but tailscaled is offline' <<< "${OFFLINE_WARN}"
+grep -q '^iptables -D FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+if grep -q '100.64.1.9' "${LOG_FILE}"; then
+  echo "FAIL: remove touched pre-existing user rule 100.64.1.9" >&2
+  exit 1
+fi
+grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -j ACCEPT' "${MOCK_IPT_STORE}"
+grep -q '^PENDING_ROUTE_REMOVE=10.7.0.1/32$' "${STATE_FILE}"
+PENDING_STATUS="$("${SCRIPT}" status)"
+grep -q 'Pending Clean: route 10.7.0.1/32' <<< "${PENDING_STATUS}"
+UNINST_PENDING="$("${INSTALLER}" --uninstall 2>&1)"
+grep -q 'WARNING: tailscaled was offline during uninstall; 10.7.0.1/32 is still advertised' <<< "${UNINST_PENDING}"
+[[ -f "${STATE_FILE}" ]]
+echo "PASS 17: state ownership protects user rules, cleans custom iface offline, and surfaces pending route cleanup"
+
+# Test 18: Partial failure rollback (fresh apply + update apply, iptables failure + tailscale set failure)
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+rm -f "${STATE_FILE}" "${MOCK_NFT_DUMP}"
+# 18a: Failure during second iptables rule rolls back first rule and newly created nft table, preserves ip_forward
+ROLLBACK_IPT_ERR="$(MOCK_IPT_FAIL_IP="100.64.1.3" IOS_IP="100.64.1.2,100.64.1.3" "${SCRIPT}" 2>&1 || true)"
+if MOCK_IPT_FAIL_IP="100.64.1.3" IOS_IP="100.64.1.2,100.64.1.3" "${SCRIPT}" >/dev/null 2>&1; then
+  echo "FAIL: apply succeeded despite iptables failure" >&2
+  exit 1
+fi
+grep -q 'ERROR: apply failed during iptables hairpin setup' <<< "${ROLLBACK_IPT_ERR}"
+grep -q 'ROLLBACK: removed 1 newly inserted iptables hairpin rule' <<< "${ROLLBACK_IPT_ERR}"
+grep -q 'ROLLBACK: deleted newly created nftables table ip surge_reflect' <<< "${ROLLBACK_IPT_ERR}"
+grep -q 'net.ipv4.ip_forward .* was intentionally preserved' <<< "${ROLLBACK_IPT_ERR}"
+[[ ! -f "${MOCK_NFT_DUMP}" ]]
+[[ ! -s "${MOCK_IPT_STORE}" ]]
+
+# 18b: Failure during tailscale set on update restores previous nft table and removes newly added iptables rule
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+rm -f "${STATE_FILE}" "${MOCK_NFT_DUMP}"
+IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q 'dnat to 100.64.1.2' "${MOCK_NFT_DUMP}"
+ROLLBACK_TS_ERR="$(MOCK_TS_SET_FAIL="1" IOS_IP="100.64.1.8" "${SCRIPT}" 2>&1 || true)"
+if MOCK_TS_SET_FAIL="1" IOS_IP="100.64.1.8" "${SCRIPT}" >/dev/null 2>&1; then
+  echo "FAIL: apply succeeded despite tailscale set failure" >&2
+  exit 1
+fi
+grep -q 'ERROR: apply failed during tailscale route advertisement' <<< "${ROLLBACK_TS_ERR}"
+grep -q 'ROLLBACK: removed 1 newly inserted iptables hairpin rule' <<< "${ROLLBACK_TS_ERR}"
+grep -q 'ROLLBACK: restored previous nftables table ip surge_reflect' <<< "${ROLLBACK_TS_ERR}"
+grep -q 'dnat to 100.64.1.2' "${MOCK_NFT_DUMP}"
+if grep -q '100.64.1.8' "${MOCK_NFT_DUMP}"; then
+  echo "FAIL: rolled-back nft table still contained failed IP 100.64.1.8" >&2
+  exit 1
+fi
+grep -qxF -- '-C FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT' "${MOCK_IPT_STORE}"
+if grep -q '100.64.1.8' "${MOCK_IPT_STORE}"; then
+  echo "FAIL: rolled-back iptables still contained failed IP 100.64.1.8" >&2
+  exit 1
+fi
+grep -q '^IPT_RULE=FORWARD|tailscale0|100.64.1.2$' "${STATE_FILE}"
+echo "PASS 18: partial apply failures safely roll back nft/iptables and preserve prior service & ip_forward"
 
 echo "ALL TESTS PASSED"

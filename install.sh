@@ -14,6 +14,7 @@ BIN_DST="${BIN_DST:-/usr/local/sbin/surge-reflect.sh}"
 SERVICE_SRC="surge-reflect.service"
 SERVICE_DST="${SERVICE_DST:-/etc/systemd/system/surge-reflect.service}"
 SYSCTL_DST="${SYSCTL_DST:-/etc/sysctl.d/99-surge-reflect.conf}"
+STATE_FILE="${STATE_FILE:-/run/surge-reflect.state}"
 
 if (( $# > 1 )); then
   echo "Too many arguments. Pass multiple IPs comma-separated, e.g.: sudo $0 100.64.1.2,100.64.1.3" >&2
@@ -110,6 +111,16 @@ if [[ "${ARG}" == "--uninstall" || "${ARG}" == "uninstall" ]]; then
   rm -f "${SERVICE_DST}" "${BIN_DST}" "${SYSCTL_DST}"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
+  fi
+  PENDING_ROUTE=""
+  if [[ -r "${STATE_FILE}" ]]; then
+    PENDING_ROUTE="$(awk -F= '$1=="PENDING_ROUTE_REMOVE"{print $2; exit}' "${STATE_FILE}" || true)"
+  fi
+  if [[ -n "${PENDING_ROUTE}" ]]; then
+    echo "WARNING: tailscaled was offline during uninstall; ${PENDING_ROUTE} is still advertised in local Tailscale prefs." >&2
+    echo "WARNING: state marker retained at ${STATE_FILE}. Once tailscaled is online, run 'tailscale set --advertise-routes=...' and remove ${STATE_FILE}." >&2
+  else
+    rm -f "${STATE_FILE}"
   fi
   echo "Uninstalled surge-reflect.service and removed installed files."
   echo "Note: runtime net.ipv4.ip_forward was intentionally left unchanged to avoid disrupting Docker/other routers."

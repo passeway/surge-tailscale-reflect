@@ -22,6 +22,7 @@ NFT_TABLE="surge_reflect"
 SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/99-surge-reflect.conf}"
 SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/surge-reflect.service}"
 LOCK_FILE="${LOCK_FILE:-/run/surge-reflect.lock}"
+STATE_FILE="${STATE_FILE:-/run/surge-reflect.state}"
 TAILSCALE_WAIT_SECS="${TAILSCALE_WAIT_SECS:-15}"
 ENABLE_UDP_GRO="${ENABLE_UDP_GRO:-1}"
 
@@ -348,6 +349,156 @@ iface_exists() {
   ip link show dev "${iface}" >/dev/null 2>&1
 }
 
+in_array() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "${item}" == "${needle}" ]] && return 0
+  done
+  return 1
+}
+
+STATE_LOADED=0
+STATE_TS_IFACE=""
+STATE_NFT_OWNED=0
+STATE_PENDING_ROUTE=""
+STATE_IPT_RULES=()
+
+read_state_file() {
+  STATE_LOADED=0
+  STATE_TS_IFACE=""
+  STATE_NFT_OWNED=0
+  STATE_PENDING_ROUTE=""
+  STATE_IPT_RULES=()
+  [[ -r "${STATE_FILE}" ]] || return 0
+  STATE_LOADED=1
+
+  local line key val chain iface ip
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line}" && "${line}" != \#* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "${key}" in
+      TS_IFACE)
+        if validate_iface "${val}"; then
+          STATE_TS_IFACE="${val}"
+        fi
+        ;;
+      NFT_OWNED)
+        [[ "${val}" == "1" ]] && STATE_NFT_OWNED=1
+        ;;
+      PENDING_ROUTE_REMOVE)
+        if [[ "${val}" == "${REFLECT_IP}/32" ]]; then
+          STATE_PENDING_ROUTE="${val}"
+        fi
+        ;;
+      IPT_RULE)
+        IFS='|' read -r chain iface ip <<< "${val}"
+        if [[ ( "${chain}" == "DOCKER-USER" || "${chain}" == "FORWARD" ) ]] \
+          && validate_iface "${iface}" && validate_ipv4 "${ip}"; then
+          if (( ${#STATE_IPT_RULES[@]} == 0 )) || ! in_array "${val}" "${STATE_IPT_RULES[@]}"; then
+            STATE_IPT_RULES+=("${val}")
+          fi
+        fi
+        ;;
+      *)
+        ;;
+    esac
+  done < "${STATE_FILE}"
+}
+
+write_state_file() {
+  local ts_iface="$1"
+  local nft_owned="$2"
+  local pending_route="$3"
+  shift 3
+  local dir tmp_state rule
+  dir="$(dirname "${STATE_FILE}")"
+  mkdir -p "${dir}"
+  tmp_state="$(mktemp "${dir}/.surge-reflect.state.XXXXXX")"
+  if {
+    printf '# Managed by surge-reflect.sh\n'
+    if [[ -n "${ts_iface}" ]]; then
+      printf 'TS_IFACE=%s\n' "${ts_iface}"
+    fi
+    printf 'NFT_OWNED=%s\n' "${nft_owned}"
+    if [[ -n "${pending_route}" ]]; then
+      printf 'PENDING_ROUTE_REMOVE=%s\n' "${pending_route}"
+    fi
+    for rule in "$@"; do
+      [[ -n "${rule}" ]] && printf 'IPT_RULE=%s\n' "${rule}"
+    done
+  } > "${tmp_state}"; then
+    chmod 0644 "${tmp_state}"
+    mv -f "${tmp_state}" "${STATE_FILE}"
+  else
+    rm -f "${tmp_state}"
+    return 1
+  fi
+}
+
+delete_ipt_rule_spec() {
+  local spec="$1"
+  local mode="${2:-all}"    # "all" or "once"
+  local chain iface ip
+  IFS='|' read -r chain iface ip <<< "${spec}"
+  [[ "${chain}" == "DOCKER-USER" || "${chain}" == "FORWARD" ]] || return 0
+  validate_iface "${iface}" || return 0
+  validate_ipv4 "${ip}" || return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+
+  if [[ "${mode}" == "once" ]]; then
+    iptables -D "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || true
+    return 0
+  fi
+  while iptables -C "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
+    iptables -D "${chain}" -i "${iface}" -o "${iface}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
+  done
+}
+
+STEP_IP_FWD=0
+NFT_HAD_TABLE=0
+NFT_MUTATED=0
+PREV_NFT_DUMP=""
+NEW_ADDED_IPT=()
+
+rollback_apply() {
+  local failed_step="$1"
+  local rule reverted_ipt=0
+
+  echo "ERROR: apply failed during ${failed_step}; rolling back resources created by this run." >&2
+
+  if (( ${#NEW_ADDED_IPT[@]} > 0 )); then
+    for rule in "${NEW_ADDED_IPT[@]}"; do
+      delete_ipt_rule_spec "${rule}" "once"
+      reverted_ipt=$(( reverted_ipt + 1 ))
+    done
+    echo "ROLLBACK: removed ${reverted_ipt} newly inserted iptables hairpin rule(s)." >&2
+  fi
+
+  if (( NFT_MUTATED == 1 )); then
+    if (( NFT_HAD_TABLE == 1 )) && [[ -n "${PREV_NFT_DUMP}" ]]; then
+      if {
+        printf 'add table ip %s\n' "${NFT_TABLE}"
+        printf 'flush table ip %s\n' "${NFT_TABLE}"
+        printf '%s\n' "${PREV_NFT_DUMP}"
+      } | nft -f - 2>/dev/null; then
+        echo "ROLLBACK: restored previous nftables table ip ${NFT_TABLE}." >&2
+      else
+        echo "WARNING: failed to restore previous nftables table ip ${NFT_TABLE}." >&2
+      fi
+    else
+      nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
+      echo "ROLLBACK: deleted newly created nftables table ip ${NFT_TABLE}." >&2
+    fi
+  fi
+
+  if (( STEP_IP_FWD == 1 )); then
+    echo "NOTE: net.ipv4.ip_forward (and ${SYSCTL_FILE}) was intentionally preserved to avoid disrupting other services." >&2
+  fi
+}
+
 show_status() {
   local host_ip ios_ip_val ts_iface ts_iface_note="" ip_fwd dev gro_state route_label="PENDING APPROVAL" r
   local is_root=1
@@ -395,6 +546,10 @@ show_status() {
   echo "Route Status : ${route_label}"
   echo "IPv4 Forward : ${ip_fwd}"
   echo "UDP GRO Fwd  : ${gro_state}"
+  read_state_file
+  if [[ -n "${STATE_PENDING_ROUTE}" ]]; then
+    echo "Pending Clean: route ${STATE_PENDING_ROUTE} (tailscaled was offline during remove)"
+  fi
   echo "--- PrimaryRoutes (approved) ---"
   if (( ${#routes[@]} > 0 )); then
     printf '  - %s\n' "${routes[@]}"
@@ -465,21 +620,33 @@ require_json_parser
 acquire_lock
 
 if [[ "${MODE}" == "remove" ]]; then
+  read_state_file
   HOST_IP_NOW="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-  TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP_NOW}")"
-  nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
-  if command -v iptables >/dev/null 2>&1; then
+  if [[ -n "${STATE_TS_IFACE}" && -z "${TS_IFACE:-}" ]]; then
+    TS_IFACE_RESOLVED="${STATE_TS_IFACE}"
+  else
+    TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP_NOW}")"
+  fi
+  if (( STATE_LOADED == 0 || STATE_NFT_OWNED == 1 )); then
+    nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
+  fi
+  if (( STATE_LOADED == 1 )); then
+    if (( ${#STATE_IPT_RULES[@]} > 0 )); then
+      for rule in "${STATE_IPT_RULES[@]}"; do
+        delete_ipt_rule_spec "${rule}" "all"
+      done
+    fi
+  elif command -v iptables >/dev/null 2>&1; then
     for ip in "${IOS_IPS[@]}"; do
       for chain in DOCKER-USER FORWARD; do
-        while iptables -C "${chain}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
-          iptables -D "${chain}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
-        done
+        delete_ipt_rule_spec "${chain}|${TS_IFACE_RESOLVED}|${ip}" "all"
       done
     done
   fi
   if [[ -n "${HOST_IP_NOW}" ]]; then
     BASE_ROUTES_RAW="$(read_advertised_routes "${REFLECT_IP}/32")" || {
       echo "Failed to parse existing Tailscale routes; skipped route update to avoid clobbering routes." >&2
+      write_state_file "" "0" "${REFLECT_IP}/32"
       exit 1
     }
     base=()
@@ -487,13 +654,20 @@ if [[ "${MODE}" == "remove" ]]; then
       mapfile -t base <<< "${BASE_ROUTES_RAW}"
     fi
     if (( ${#base[@]} > 0 )); then
-      tailscale set --advertise-routes="$(join_routes "${base[@]}")"
+      RESTORE_ROUTES="$(join_routes "${base[@]}")"
     else
-      tailscale set --advertise-routes=""
+      RESTORE_ROUTES=""
     fi
+    if ! tailscale set --advertise-routes="${RESTORE_ROUTES}"; then
+      write_state_file "" "0" "${REFLECT_IP}/32"
+      echo "WARNING: removed local rules, but failed to withdraw ${REFLECT_IP}/32 via tailscale set; retained pending cleanup marker at ${STATE_FILE}." >&2
+      exit 1
+    fi
+    rm -f "${STATE_FILE}"
     echo "Removed ${NFT_TABLE} rules and ${REFLECT_IP}/32 advertisement."
   else
-    echo "Removed ${NFT_TABLE} rules (tailscaled offline; skipped route update)." >&2
+    write_state_file "" "0" "${REFLECT_IP}/32"
+    echo "WARNING: removed ${NFT_TABLE} and owned iptables rules, but tailscaled is offline so ${REFLECT_IP}/32 is still advertised in Tailscale prefs. Once tailscaled is online, re-run remove or 'tailscale set --advertise-routes=...' to finish cleanup." >&2
   fi
   exit 0
 fi
@@ -520,15 +694,30 @@ if [[ -n "${BASE_ROUTES_RAW}" ]]; then
   mapfile -t base <<< "${BASE_ROUTES_RAW}"
 fi
 
+# Capture previous state ownership before mutating host rules.
+read_state_file
+PREV_OWNED_IPT=()
+if (( ${#STATE_IPT_RULES[@]} > 0 )); then
+  PREV_OWNED_IPT=("${STATE_IPT_RULES[@]}")
+fi
+
 # 1. IPv4 forwarding, persisted across reboot
 enable_ip_forward
+STEP_IP_FWD=1
 
 # 2. Optional UDP GRO forwarding acceleration (best-effort, non-fatal)
 apply_udp_gro
 
 # 3. Atomic nftables table update BEFORE advertising the subnet route so
 #    packets arriving immediately after route advertisement are never dropped.
-{
+if PREV_NFT_DUMP="$(nft list table ip "${NFT_TABLE}" 2>/dev/null)" && [[ -n "${PREV_NFT_DUMP}" ]]; then
+  NFT_HAD_TABLE=1
+else
+  PREV_NFT_DUMP=""
+  NFT_HAD_TABLE=0
+fi
+
+if ! {
   printf 'add table ip %s\n' "${NFT_TABLE}"
   printf 'flush table ip %s\n' "${NFT_TABLE}"
   printf 'table ip %s {\n' "${NFT_TABLE}"
@@ -547,31 +736,69 @@ apply_udp_gro
   done
   printf '    }\n'
   printf '}\n'
-} | nft -f -
+} | nft -f -; then
+  rollback_apply "nftables update"
+  exit 1
+fi
+NFT_MUTATED=1
 
 # 4. Allow hairpin through Docker/iptables firewalls:
 #    Prefer DOCKER-USER when present (preserved across Docker reloads);
 #    otherwise insert into FORWARD when its default policy is DROP.
+OWNED_IPT=()
+IPT_TARGET_CHAIN=""
 if command -v iptables >/dev/null 2>&1; then
   if iptables -S DOCKER-USER >/dev/null 2>&1; then
-    for ip in "${IOS_IPS[@]}"; do
-      iptables -C DOCKER-USER -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
-        || iptables -I DOCKER-USER 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
-    done
+    IPT_TARGET_CHAIN="DOCKER-USER"
   elif iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
-    for ip in "${IOS_IPS[@]}"; do
-      iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
-        || iptables -I FORWARD 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
-    done
+    IPT_TARGET_CHAIN="FORWARD"
   fi
+fi
+
+if [[ -n "${IPT_TARGET_CHAIN}" ]]; then
+  for ip in "${IOS_IPS[@]}"; do
+    rule_spec="${IPT_TARGET_CHAIN}|${TS_IFACE_RESOLVED}|${ip}"
+    if iptables -C "${IPT_TARGET_CHAIN}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; then
+      if (( ${#PREV_OWNED_IPT[@]} > 0 )) && in_array "${rule_spec}" "${PREV_OWNED_IPT[@]}"; then
+        OWNED_IPT+=("${rule_spec}")
+      fi
+    else
+      if ! iptables -I "${IPT_TARGET_CHAIN}" 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT; then
+        rollback_apply "iptables hairpin setup (${IPT_TARGET_CHAIN})"
+        exit 1
+      fi
+      NEW_ADDED_IPT+=("${rule_spec}")
+      OWNED_IPT+=("${rule_spec}")
+    fi
+  done
 fi
 
 # 5. Advertise 10.7.0.1/32 only after local reflection rules are active.
 #    Approve it afterwards in the Tailscale admin console.
 if (( ${#base[@]} > 0 )); then
-  tailscale set --advertise-routes="$(join_routes "${base[@]}" "${REFLECT_IP}/32")"
+  TARGET_ROUTES="$(join_routes "${base[@]}" "${REFLECT_IP}/32")"
 else
-  tailscale set --advertise-routes="${REFLECT_IP}/32"
+  TARGET_ROUTES="${REFLECT_IP}/32"
+fi
+if ! tailscale set --advertise-routes="${TARGET_ROUTES}"; then
+  rollback_apply "tailscale route advertisement"
+  exit 1
+fi
+
+# 6. Remove any stale iptables rules owned by a previous apply (e.g. changed IOS_IP or TS_IFACE)
+#    and persist the new ownership state atomically.
+if (( ${#PREV_OWNED_IPT[@]} > 0 )); then
+  for old_rule in "${PREV_OWNED_IPT[@]}"; do
+    if (( ${#OWNED_IPT[@]} == 0 )) || ! in_array "${old_rule}" "${OWNED_IPT[@]}"; then
+      delete_ipt_rule_spec "${old_rule}" "all"
+    fi
+  done
+fi
+
+if (( ${#OWNED_IPT[@]} > 0 )); then
+  write_state_file "${TS_IFACE_RESOLVED}" "1" "" "${OWNED_IPT[@]}"
+else
+  write_state_file "${TS_IFACE_RESOLVED}" "1" ""
 fi
 
 nft list table ip "${NFT_TABLE}"
