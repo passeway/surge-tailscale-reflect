@@ -268,13 +268,17 @@ if run_ns iptables -C FORWARD -i ts-custom0 -o ts-custom0 -s 100.64.9.8 -d 100.6
   exit 1
 fi
 rm -f "${TMPDIR}/surge-reflect.state"
-run_script_mode remove MOCK_TS_OFFLINE=1 IOS_IP="100.64.1.2" >/dev/null 2>&1
+run_script_mode remove MOCK_TS_OFFLINE=1 >/dev/null 2>&1
 if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT 2>/dev/null; then
   echo "FAIL: commented rule remained after offline remove without state file" >&2
   exit 1
 fi
 run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
 run_ns iptables -D DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
-echo "PASS NETNS 7: SIGKILL orphans are cleaned without state file while untagged user rules stay intact"
+if run_script IOS_IP="100.64.0.10" >/dev/null 2>&1; then
+  echo "FAIL: accepted reflector host's own IP 100.64.0.10" >&2
+  exit 1
+fi
+echo "PASS NETNS 7: SIGKILL orphans & IOS_IP-free remove work, user rules intact, self-IP rejected"
 
 echo "ALL NETNS INTEGRATION TESTS PASSED"

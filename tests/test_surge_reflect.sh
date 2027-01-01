@@ -617,4 +617,40 @@ if grep -q '100.64.1.8' "${MOCK_IPT_STORE}"; then
 fi
 echo "PASS 18: partial apply failures safely roll back nft/iptables and preserve prior service & ip_forward"
 
+# Test 19: Reject reflector host's own IP as IOS_IP, support IOS_IP-free remove, and uninstall orphan cleanup when service is inactive
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+rm -f "${STATE_FILE}" "${MOCK_NFT_DUMP}"
+for self_ip in "100.64.0.10" "100.64.1.2,100.64.0.10"; do
+  SELF_ERR="$(IOS_IP="${self_ip}" "${SCRIPT}" 2>&1 || true)"
+  if IOS_IP="${self_ip}" "${SCRIPT}" >/dev/null 2>&1; then
+    echo "FAIL: accepted reflector host's own IP in '${self_ip}'" >&2
+    exit 1
+  fi
+  grep -q "is this reflector host's own Tailscale IP" <<< "${SELF_ERR}"
+done
+if grep -q '^nft -f -$' "${LOG_FILE}"; then
+  echo "FAIL: mutated nft after rejecting self IP" >&2
+  exit 1
+fi
+
+# IOS_IP-free remove works cleanly
+IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+[[ ! -e "${STATE_FILE}" ]]
+: > "${LOG_FILE}"
+env -u IOS_IP "${SCRIPT}" remove >/dev/null
+grep -q '^nft delete table ip surge_reflect$' "${LOG_FILE}"
+grep -q '^iptables -D FORWARD -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -m comment --comment surge-reflect -j ACCEPT$' "${LOG_FILE}"
+[[ ! -s "${MOCK_IPT_STORE}" ]]
+
+# install.sh --uninstall cleans orphaned kernel rules even when systemd service is inactive
+IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+rm -f "${MOCK_SVC_ACTIVE}"
+: > "${LOG_FILE}"
+"${INSTALLER}" --uninstall >/dev/null
+grep -q '^nft delete table ip surge_reflect$' "${LOG_FILE}"
+[[ ! -f "${MOCK_NFT_DUMP}" ]]
+[[ ! -s "${MOCK_IPT_STORE}" ]]
+echo "PASS 19: self-IP rejected, IOS_IP-free remove works, and --uninstall cleans inactive orphans"
+
 echo "ALL TESTS PASSED"

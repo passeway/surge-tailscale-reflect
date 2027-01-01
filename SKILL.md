@@ -41,7 +41,7 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 1. **Reflector host**:
    - Copy `surge-reflect.sh`, `surge-reflect.service`, and `install.sh` to the Linux reflector host.
    - Run `sudo ./install.sh <IOS_IP>` (supports comma-separated multi-device IPs like `100.64.1.2,100.64.1.3`, or edit `Environment=IOS_IP=...` in `surge-reflect.service` and run `sudo ./install.sh`). Re-running `install.sh` with updated IPs stops the previous service first so stale rules are cleaned cleanly.
-   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot (with `systemd` `Restart=on-failure` backoff), enables best-effort `ethtool` UDP GRO forwarding (logging an info note if `ethtool` is absent), verifies and deduplicates existing subnet routes from `tailscale debug prefs` (`AdvertiseRoutes`, filtering out Exit Node `0.0.0.0/0` / `::/0`; fails closed if prefs JSON is malformed), auto-detects and verifies the Tailscale interface (override with `TS_IFACE`), atomically loads an independent nft table `ip surge_reflect` + Docker `DOCKER-USER` (or `FORWARD DROP`) hairpin rules first, and advertises `10.7.0.1/32` last.
+   - The script persists `net.ipv4.ip_forward = 1`, waits up to 15s for `tailscaled` IPv4 on boot (with `systemd` `Restart=on-failure` backoff and `PartOf=tailscaled.service`), rejects using the reflector host's own Tailscale IP as `IOS_IP`, enables best-effort `ethtool` UDP GRO forwarding (logging an info note if `ethtool` is absent), verifies and deduplicates existing subnet routes from `tailscale debug prefs` (`AdvertiseRoutes`, filtering out Exit Node `0.0.0.0/0` / `::/0`; fails closed if prefs JSON is malformed), auto-detects and verifies the Tailscale interface (override with `TS_IFACE`), atomically loads an independent nft table `ip surge_reflect` + Docker `DOCKER-USER` (or `FORWARD DROP`) hairpin rules tagged with `-m comment --comment surge-reflect`, advertises `10.7.0.1/32` last, and automatically rolls back newly created firewall resources (restoring any prior `surge_reflect` table on update) if a step fails.
 2. **Tailscale admin console**:
    - User approves `10.7.0.1/32` under Machines -> reflector host -> subnet routes.
    - Verify with `sudo /usr/local/sbin/surge-reflect.sh status` that `PrimaryRoutes` includes `10.7.0.1/32` before proceeding.
@@ -87,9 +87,9 @@ Key mechanism to keep straight: Tailscale subnet routing only picks the next-hop
 sudo ./install.sh --uninstall
 ```
 
-(Or manually run `systemctl disable --now surge-reflect.service`, remove `/etc/systemd/system/surge-reflect.service`, `/usr/local/sbin/surge-reflect.sh`, `/etc/sysctl.d/99-surge-reflect.conf`, and run `systemctl daemon-reload`.)
+(Or manually run `systemctl disable --now surge-reflect.service`, `sudo /usr/local/sbin/surge-reflect.sh remove`, remove `/etc/systemd/system/surge-reflect.service`, `/usr/local/sbin/surge-reflect.sh`, `/etc/sysctl.d/99-surge-reflect.conf`, `/run/surge-reflect.state`, and run `systemctl daemon-reload`.)
 
-`ExecStop` automatically removes the `ip surge_reflect` nft table, cleans up the hairpin `iptables` rule if added, and restores previous approved advertised routes. Then disable `surge-reflect.sgmodule` (or revert the main profile edits) and revoke the `10.7.0.1/32` approval in the Tailscale admin console.
+`ExecStop` (and `surge-reflect.sh remove`, which needs no `IOS_IP`) removes the `ip surge_reflect` nft table, cleans only `iptables` rules tagged with `--comment surge-reflect` (surviving `SIGKILL` and never touching untagged user rules), and restores previous approved advertised routes (recording a pending cleanup marker at `/run/surge-reflect.state` and warning if `tailscaled` is offline). `install.sh --uninstall` also detects and cleans orphaned kernel rules even if the service was already inactive/failed. Then disable `surge-reflect.sgmodule` (or revert the main profile edits) and revoke the `10.7.0.1/32` approval in the Tailscale admin console.
 
 ## References
 

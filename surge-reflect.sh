@@ -9,7 +9,7 @@
 # Usage:
 #   IOS_IP=100.x.x.x ./surge-reflect.sh                  # single device
 #   IOS_IP=100.x.x.1,100.x.x.2 ./surge-reflect.sh        # multiple devices
-#   IOS_IP=100.x.x.x ./surge-reflect.sh remove           # tear down + restore routes
+#   sudo ./surge-reflect.sh remove                       # tear down + restore routes
 #   sudo ./surge-reflect.sh status                       # read-only status & counters
 #
 # IOS_IP is one or more comma-separated iOS Tailscale IPv4 addresses
@@ -360,18 +360,13 @@ in_array() {
   return 1
 }
 
-STATE_LOADED=0
-STATE_NFT_OWNED=0
 STATE_PENDING_ROUTE=""
 STATE_IPT_RULES=()
 
 read_state_file() {
-  STATE_LOADED=0
-  STATE_NFT_OWNED=0
   STATE_PENDING_ROUTE=""
   STATE_IPT_RULES=()
   [[ -r "${STATE_FILE}" ]] || return 0
-  STATE_LOADED=1
 
   local line key val chain iface ip
   while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -379,9 +374,6 @@ read_state_file() {
     key="${line%%=*}"
     val="${line#*=}"
     case "${key}" in
-      NFT_OWNED)
-        [[ "${val}" == "1" ]] && STATE_NFT_OWNED=1
-        ;;
       PENDING_ROUTE_REMOVE)
         if [[ "${val}" == "${REFLECT_IP}/32" ]]; then
           STATE_PENDING_ROUTE="${val}"
@@ -402,27 +394,15 @@ read_state_file() {
   done < "${STATE_FILE}"
 }
 
-write_state_file() {
-  local ts_iface="$1"
-  local nft_owned="$2"
-  local pending_route="$3"
-  shift 3
-  local dir tmp_state rule
+write_pending_route_state() {
+  local pending_route="$1"
+  local dir tmp_state
   dir="$(dirname "${STATE_FILE}")"
   mkdir -p "${dir}"
   tmp_state="$(mktemp "${dir}/.surge-reflect.state.XXXXXX")"
   if {
     printf '# Managed by surge-reflect.sh\n'
-    if [[ -n "${ts_iface}" ]]; then
-      printf 'TS_IFACE=%s\n' "${ts_iface}"
-    fi
-    printf 'NFT_OWNED=%s\n' "${nft_owned}"
-    if [[ -n "${pending_route}" ]]; then
-      printf 'PENDING_ROUTE_REMOVE=%s\n' "${pending_route}"
-    fi
-    for rule in "$@"; do
-      [[ -n "${rule}" ]] && printf 'IPT_RULE=%s\n' "${rule}"
-    done
+    printf 'PENDING_ROUTE_REMOVE=%s\n' "${pending_route}"
   } > "${tmp_state}"; then
     chmod 0644 "${tmp_state}"
     mv -f "${tmp_state}" "${STATE_FILE}"
@@ -641,17 +621,6 @@ if [[ "${MODE}" != "apply" && "${MODE}" != "remove" ]]; then
 fi
 
 require_root "${MODE}"
-
-IOS_IP="${IOS_IP:?set IOS_IP to the iOS Tailscale IP(s), e.g. IOS_IP=100.64.1.2}"
-PARSED_IOS_IPS="$(parse_ios_ips "${IOS_IP}")" || {
-  echo "Invalid IOS_IP: '${IOS_IP}' (expected valid non-loopback IPv4 address(es), comma-separated)" >&2
-  exit 1
-}
-mapfile -t IOS_IPS <<< "${PARSED_IOS_IPS}"
-for ip in "${IOS_IPS[@]}"; do
-  warn_if_non_cgnat "${ip}"
-done
-
 require_cmd tailscale
 require_cmd nft
 require_json_parser
@@ -660,11 +629,9 @@ acquire_lock
 if [[ "${MODE}" == "remove" ]]; then
   read_state_file
   HOST_IP_NOW="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-  if (( STATE_LOADED == 0 || STATE_NFT_OWNED == 1 )); then
-    nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
-  fi
-  # Always remove all iptables rules tagged with IPT_COMMENT (works even after SIGKILL
-  # or when STATE_FILE is missing, and never touches untagged user rules).
+  nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
+  # Always remove all iptables rules tagged with IPT_COMMENT (works without IOS_IP,
+  # after SIGKILL, or when STATE_FILE is missing, and never touches untagged user rules).
   mapfile -t COMMENTED_IPT < <(list_commented_ipt_rules)
   if (( ${#COMMENTED_IPT[@]} > 0 )); then
     for rule in "${COMMENTED_IPT[@]}"; do
@@ -680,7 +647,7 @@ if [[ "${MODE}" == "remove" ]]; then
   if [[ -n "${HOST_IP_NOW}" ]]; then
     BASE_ROUTES_RAW="$(read_advertised_routes "${REFLECT_IP}/32")" || {
       echo "Failed to parse existing Tailscale routes; skipped route update to avoid clobbering routes." >&2
-      write_state_file "" "0" "${REFLECT_IP}/32"
+      write_pending_route_state "${REFLECT_IP}/32"
       exit 1
     }
     base=()
@@ -693,22 +660,36 @@ if [[ "${MODE}" == "remove" ]]; then
       RESTORE_ROUTES=""
     fi
     if ! tailscale set --advertise-routes="${RESTORE_ROUTES}"; then
-      write_state_file "" "0" "${REFLECT_IP}/32"
+      write_pending_route_state "${REFLECT_IP}/32"
       echo "WARNING: removed local rules, but failed to withdraw ${REFLECT_IP}/32 via tailscale set; retained pending cleanup marker at ${STATE_FILE}." >&2
       exit 1
     fi
     rm -f "${STATE_FILE}"
     echo "Removed ${NFT_TABLE} rules and ${REFLECT_IP}/32 advertisement."
   else
-    write_state_file "" "0" "${REFLECT_IP}/32"
+    write_pending_route_state "${REFLECT_IP}/32"
     echo "WARNING: removed ${NFT_TABLE} and owned iptables rules, but tailscaled is offline so ${REFLECT_IP}/32 is still advertised in Tailscale prefs. Once tailscaled is online, re-run remove or 'tailscale set --advertise-routes=...' to finish cleanup." >&2
   fi
   exit 0
 fi
 
+IOS_IP="${IOS_IP:?set IOS_IP to the iOS Tailscale IP(s), e.g. IOS_IP=100.64.1.2}"
+PARSED_IOS_IPS="$(parse_ios_ips "${IOS_IP}")" || {
+  echo "Invalid IOS_IP: '${IOS_IP}' (expected valid non-loopback IPv4 address(es), comma-separated)" >&2
+  exit 1
+}
+mapfile -t IOS_IPS <<< "${PARSED_IOS_IPS}"
+for ip in "${IOS_IPS[@]}"; do
+  warn_if_non_cgnat "${ip}"
+done
+
 HOST_IP="$(wait_for_host_ip || true)"
 if [[ -z "${HOST_IP}" ]]; then
   echo "No valid Tailscale IPv4 found after ${TAILSCALE_WAIT_SECS}s; is tailscaled logged in and online?" >&2
+  exit 1
+fi
+if in_array "${HOST_IP}" "${IOS_IPS[@]}"; then
+  echo "Invalid IOS_IP: '${HOST_IP}' is this reflector host's own Tailscale IP; pass your iOS Surge Tailscale IP instead." >&2
   exit 1
 fi
 TS_IFACE_RESOLVED="$(detect_ts_iface "${HOST_IP}")"
@@ -834,6 +815,6 @@ if (( ${#PREV_OWNED_IPT[@]} > 0 )); then
   done
 fi
 
-write_state_file "${TS_IFACE_RESOLVED}" "1" ""
+rm -f "${STATE_FILE}"
 
 nft list table ip "${NFT_TABLE}"

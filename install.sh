@@ -105,8 +105,39 @@ warn_if_non_cgnat_list() {
 }
 
 if [[ "${ARG}" == "--uninstall" || "${ARG}" == "uninstall" ]]; then
+  WAS_ACTIVE=0
   if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet surge-reflect.service 2>/dev/null; then
+      WAS_ACTIVE=1
+    fi
     systemctl disable --now surge-reflect.service 2>/dev/null || true
+  fi
+  # If the service was inactive/failed (or rules were applied manually / left after SIGKILL),
+  # systemd won't invoke ExecStop. Detect leftover kernel rules and clean them explicitly.
+  if (( WAS_ACTIVE == 0 )); then
+    CLEANER=""
+    if [[ -x "${BIN_DST}" ]]; then
+      CLEANER="${BIN_DST}"
+    elif [[ -f "./surge-reflect.sh" ]]; then
+      CLEANER="./surge-reflect.sh"
+    fi
+    if [[ -n "${CLEANER}" ]] && command -v nft >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1; then
+      HAS_ORPHAN=0
+      if nft list table ip surge_reflect >/dev/null 2>&1; then
+        HAS_ORPHAN=1
+      elif command -v iptables >/dev/null 2>&1; then
+        for chain in DOCKER-USER FORWARD; do
+          CHAIN_DUMP="$(iptables -S "${chain}" 2>/dev/null || true)"
+          if grep -Eq -- '--comment[[:space:]]+"?surge-reflect"?([[:space:]]|$)' <<< "${CHAIN_DUMP}"; then
+            HAS_ORPHAN=1
+            break
+          fi
+        done
+      fi
+      if (( HAS_ORPHAN == 1 )); then
+        bash "${CLEANER}" remove || true
+      fi
+    fi
   fi
   rm -f "${SERVICE_DST}" "${BIN_DST}" "${SYSCTL_DST}"
   if command -v systemctl >/dev/null 2>&1; then
