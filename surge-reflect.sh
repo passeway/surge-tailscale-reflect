@@ -561,7 +561,9 @@ show_status() {
     echo "(requires root: run with sudo)"
   else
     nft list table ip "${NFT_TABLE}" 2>/dev/null || echo "(table not loaded)"
-    if nft list ruleset 2>/dev/null | grep -Eq 'hook forward .*policy drop'; then
+    local nft_ruleset
+    nft_ruleset="$(nft list ruleset 2>/dev/null || true)"
+    if grep -Eq 'hook forward .*policy drop' <<< "${nft_ruleset}"; then
       echo "NOTE: detected an nftables forward chain with 'policy drop' (ensure ${ts_iface} hairpin is allowed if return traffic stalls)."
     fi
   fi
@@ -750,8 +752,11 @@ IPT_TARGET_CHAIN=""
 if command -v iptables >/dev/null 2>&1; then
   if iptables -S DOCKER-USER >/dev/null 2>&1; then
     IPT_TARGET_CHAIN="DOCKER-USER"
-  elif iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
-    IPT_TARGET_CHAIN="FORWARD"
+  else
+    IPT_FWD_RULES="$(iptables -S FORWARD 2>/dev/null || true)"
+    if grep -q '^-P FORWARD DROP' <<< "${IPT_FWD_RULES}"; then
+      IPT_TARGET_CHAIN="FORWARD"
+    fi
   fi
 fi
 

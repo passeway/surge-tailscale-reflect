@@ -465,7 +465,8 @@ fi
 echo "PASS 14: fails cleanly when neither python3 nor jq is installed"
 
 # Test 15: Anti-drift contract check + --help without root + non-root status warning (in non-root CI)
-SKIP_ROOT_CHECK=0 "${INSTALLER}" --help | grep -q '^Usage:'
+HELP_OUT="$(SKIP_ROOT_CHECK=0 "${INSTALLER}" --help)"
+grep -q '^Usage:' <<< "${HELP_OUT}"
 if (( EUID != 0 )); then
   NONROOT_STATUS="$(SKIP_ROOT_CHECK=0 "${SCRIPT}" status)"
   grep -q 'WARNING: run with sudo/root' <<< "${NONROOT_STATUS}"

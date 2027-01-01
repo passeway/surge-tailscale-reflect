@@ -41,7 +41,11 @@ cleanup() {
   ip netns del "${NS}" 2>/dev/null || true
   rm -rf "${TMPDIR}"
 }
+on_err() {
+  echo "FAIL: netns test failed at line ${1}: ${2}" >&2
+}
 trap cleanup EXIT
+trap 'on_err "${LINENO}" "${BASH_COMMAND}"' ERR
 
 ip netns add "${NS}"
 
@@ -184,7 +188,8 @@ echo "PASS NETNS 3: DOCKER-USER preference and stale rule cleanup on IOS_IP upda
 run_ns ip addr del 100.64.0.10/32 dev tailscale0
 run_ns ip addr add 100.64.0.10/32 dev ts-custom0
 run_script IOS_IP="100.64.1.2" >/dev/null
-run_ns nft list table ip surge_reflect | grep -q 'iifname "ts-custom0"'
+NFT_CUSTOM="$(run_ns nft list table ip surge_reflect)"
+grep -q 'iifname "ts-custom0"' <<< "${NFT_CUSTOM}"
 run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT
 
 OFFLINE_MSG="$(run_script_mode remove MOCK_TS_OFFLINE=1 IOS_IP="100.64.1.2" 2>&1)"
@@ -198,7 +203,8 @@ if run_ns iptables -C DOCKER-USER -i ts-custom0 -o ts-custom0 -s 100.64.1.2 -d 1
   exit 1
 fi
 grep -q '^PENDING_ROUTE_REMOVE=10.7.0.1/32$' "${TMPDIR}/surge-reflect.state"
-run_script_mode status | grep -q 'Pending Clean: route 10.7.0.1/32'
+PENDING_STATUS="$(run_script_mode status)"
+grep -q 'Pending Clean: route 10.7.0.1/32' <<< "${PENDING_STATUS}"
 rm -f "${TMPDIR}/surge-reflect.state"
 echo "PASS NETNS 4: custom interface cleanup succeeds even when tailscaled is offline"
 
