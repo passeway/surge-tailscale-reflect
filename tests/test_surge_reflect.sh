@@ -69,19 +69,35 @@ EOF
 cat > "${MOCK_BIN}/iptables" <<'EOF'
 #!/usr/bin/env bash
 echo "iptables $*" >> "${MOCK_LOG}"
-if [[ "$1" == "-S" ]]; then
+if [[ "$1" == "-S" && "$2" == "DOCKER-USER" ]]; then
+  if [[ "${MOCK_DOCKER_USER:-0}" == "1" ]]; then
+    echo "-N DOCKER-USER"
+    exit 0
+  fi
+  exit 1
+elif [[ "$1" == "-S" ]]; then
   echo "-P FORWARD DROP"
 elif [[ "$1" == "-C" ]]; then
   grep -qxF -- "$*" "${MOCK_IPT_STORE}" 2>/dev/null
 elif [[ "$1" == "-I" ]]; then
+  chain="$2"
   shift 3
-  echo "-C FORWARD $*" >> "${MOCK_IPT_STORE}"
+  echo "-C ${chain} $*" >> "${MOCK_IPT_STORE}"
 elif [[ "$1" == "-D" ]]; then
+  chain="$2"
   shift 2
   if [[ -f "${MOCK_IPT_STORE}" ]]; then
-    grep -vxF -- "-C FORWARD $*" "${MOCK_IPT_STORE}" > "${MOCK_IPT_STORE}.tmp" || true
+    grep -vxF -- "-C ${chain} $*" "${MOCK_IPT_STORE}" > "${MOCK_IPT_STORE}.tmp" || true
     mv "${MOCK_IPT_STORE}.tmp" "${MOCK_IPT_STORE}"
   fi
+fi
+EOF
+
+cat > "${MOCK_BIN}/conntrack" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "-L" && "$2" == "-d" && "$3" == "10.7.0.1" ]]; then
+  echo "tcp 6 431999 ESTABLISHED src=100.64.1.2 dst=10.7.0.1"
+  echo "tcp 6 431998 ESTABLISHED src=100.64.1.2 dst=10.7.0.1"
 fi
 EOF
 
@@ -182,13 +198,13 @@ ADV_LINE="$(grep -n '^tailscale set --advertise-routes=' "${LOG_FILE}" | head -n
 (( NFT_LINE < ADV_LINE && IPT_LINE < ADV_LINE ))
 echo "PASS 2: apply builds nft & iptables BEFORE advertising route"
 
-# Test 3: Preserve pending/HA routes via debug prefs AND strip Exit Node default routes
+# Test 3: Preserve pending/HA routes via debug prefs, strip Exit Node defaults, and deduplicate
 : > "${LOG_FILE}"
-export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":["0.0.0.0/0","::/0","192.168.1.0/24","10.10.0.0/24","10.7.0.1/32"]}'
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":["0.0.0.0/0","::/0","192.168.1.0/24","10.10.0.0/24","192.168.1.0/24","10.7.0.1/32"]}'
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"],"Addrs":["203.0.113.99:41641"]}}'
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24,10.7.0.1/32$' "${LOG_FILE}"
-echo "PASS 3: pending & HA routes preserved while Exit Node 0.0.0.0/0 and ::/0 filtered"
+echo "PASS 3: pending & HA routes preserved, deduplicated, and Exit Node defaults filtered"
 
 # Test 4: Malformed/non-object debug prefs or empty status fallback MUST abort cleanly
 : > "${LOG_FILE}"
@@ -268,6 +284,7 @@ grep -q 'iOS IP(s)    : 100.64.9.9,100.64.9.10' <<< "${STATUS_OK}"
 grep -q 'Reflector IP : 100.64.0.10' <<< "${STATUS_OK}"
 grep -q 'Route Status : APPROVED' <<< "${STATUS_OK}"
 grep -q 'UDP GRO Fwd  : on (eth0)' <<< "${STATUS_OK}"
+grep -q 'Active flows : 2' <<< "${STATUS_OK}"
 grep -q "NOTE: detected an nftables forward chain with 'policy drop'" <<< "${STATUS_OK}"
 if grep -q '203.0.113.99' <<< "${STATUS_OK}"; then
   echo "FAIL: status leaked public IP from Addrs!" >&2
@@ -447,7 +464,7 @@ for fn in ("validate_ipv4", "validate_ios_ip"):
 PY
 echo "PASS 15: anti-drift validators, --help without root, and non-root guards verified"
 
-# Test 16: ENABLE_UDP_GRO=0 skips ethtool, and IPv6-only default route fallback works
+# Test 16: ENABLE_UDP_GRO=0 skips ethtool, IPv6-only netdev fallback, missing ethtool INFO, and DOCKER-USER preference
 : > "${LOG_FILE}"
 export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
 ENABLE_UDP_GRO="0" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
@@ -458,6 +475,27 @@ fi
 : > "${LOG_FILE}"
 MOCK_IPV6_ONLY_ROUTE="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^ethtool -K eth6 rx-udp-gro-forwarding on rx-gro-list off$' "${LOG_FILE}"
-echo "PASS 16: ENABLE_UDP_GRO=0 and IPv6-only netdev fallback work"
+
+: > "${LOG_FILE}"
+: > "${MOCK_IPT_STORE}"
+MOCK_DOCKER_USER="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q '^iptables -I DOCKER-USER 1 -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+if grep -q '^iptables -I FORWARD 1 ' "${LOG_FILE}"; then
+  echo "FAIL: inserted into FORWARD when DOCKER-USER was available" >&2
+  exit 1
+fi
+: > "${LOG_FILE}"
+MOCK_DOCKER_USER="1" IOS_IP="100.64.1.2" "${SCRIPT}" remove >/dev/null
+grep -q '^iptables -D DOCKER-USER -i tailscale0 -o tailscale0 -s 100.64.1.2 -d 100.64.1.2 -j ACCEPT$' "${LOG_FILE}"
+
+NO_ETHTOOL_BIN="${TMPDIR}/noethtool"
+mkdir -p "${NO_ETHTOOL_BIN}"
+for tool in bash awk grep sed cat head tr python3 tailscale nft sysctl iptables ip flock mkdir dirname; do
+  tpath="$(command -v "${tool}" || true)"
+  [[ -n "${tpath}" ]] && ln -sf "${tpath}" "${NO_ETHTOOL_BIN}/${tool}"
+done
+ETH_INFO="$(PATH="${NO_ETHTOOL_BIN}" IOS_IP="100.64.1.2" "${SCRIPT}" 2>&1 >/dev/null)"
+grep -q 'INFO: ethtool not installed; skipping UDP GRO forwarding offload.' <<< "${ETH_INFO}"
+echo "PASS 16: UDP GRO toggle, IPv6 netdev, missing ethtool INFO, and DOCKER-USER hairpin work"
 
 echo "ALL TESTS PASSED"

@@ -66,7 +66,7 @@ sudo ./install.sh 100.x.x.1,100.x.x.2
 
 > [!NOTE]
 > - 参数中的 `100.x.x.x` 必须是 **iOS 端 Surge 内置 Tailscale 策略分配到的 IPv4**（可在 Tailscale Admin Console 或反射主机执行 `tailscale status` 查看），**不要填成反射主机自身 IP 或官方 Tailscale App 的 IP**。
-> - 脚本会自动开启并持久化 IPv4 转发、尝试开启默认网卡 UDP GRO 转发加速、保留主机现有子网路由（自动过滤 Exit Node 默认路由 `0.0.0.0/0` 与 `::/0`）并兼容 Docker `FORWARD DROP`。后续更换或增删设备 IP 时直接重跑 `./install.sh <新IP列表>` 即可无残留更新。
+> - 脚本会自动开启并持久化 IPv4 转发、每次启动自动开启默认网卡 UDP GRO 转发加速（缺失 `ethtool` 时给出提示）、保留并去重主机现有子网路由（自动过滤 Exit Node 默认路由 `0.0.0.0/0` 与 `::/0`），并在存在 Docker 时优先将 hairpin 放行规则写入持久链 `DOCKER-USER`（否则回退 `FORWARD`）。后续更换或增删设备 IP 时直接重跑 `./install.sh <新IP列表>` 即可无残留更新。
 
 ### 2. 在 Tailscale 后台批准路由
 

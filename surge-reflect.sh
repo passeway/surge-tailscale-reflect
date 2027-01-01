@@ -211,10 +211,23 @@ read_advertised_routes() {
 }
 
 join_routes() {
-  local out="" r
+  local out="" r existing dup
+  local -a seen=()
   for r in "$@"; do
     [[ -n "${r}" ]] || continue
-    out="${out:+${out},}${r}"
+    dup=0
+    if (( ${#seen[@]} > 0 )); then
+      for existing in "${seen[@]}"; do
+        if [[ "${existing}" == "${r}" ]]; then
+          dup=1
+          break
+        fi
+      done
+    fi
+    if (( dup == 0 )); then
+      seen+=("${r}")
+      out="${out:+${out},}${r}"
+    fi
   done
   printf '%s\n' "${out}"
 }
@@ -291,7 +304,10 @@ enable_ip_forward() {
 
 apply_udp_gro() {
   [[ "${ENABLE_UDP_GRO}" == "1" ]] || return 0
-  command -v ethtool >/dev/null 2>&1 || return 0
+  if ! command -v ethtool >/dev/null 2>&1; then
+    echo "INFO: ethtool not installed; skipping UDP GRO forwarding offload." >&2
+    return 0
+  fi
   local dev
   dev="$(detect_default_netdev)"
   [[ -n "${dev}" ]] || return 0
@@ -400,7 +416,17 @@ show_status() {
       echo "(requires root: run with sudo)"
     else
       iptables -S FORWARD 2>/dev/null | head -n 5 || true
+      if iptables -S DOCKER-USER >/dev/null 2>&1; then
+        echo "--- iptables DOCKER-USER ---"
+        iptables -S DOCKER-USER 2>/dev/null | head -n 5 || true
+      fi
     fi
+  fi
+  if (( is_root == 1 )) && command -v conntrack >/dev/null 2>&1; then
+    local ct_count
+    ct_count="$(conntrack -L -d "${REFLECT_IP}" 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+    echo "--- conntrack active flows (${REFLECT_IP}) ---"
+    echo "Active flows : ${ct_count}"
   fi
 }
 
@@ -444,8 +470,10 @@ if [[ "${MODE}" == "remove" ]]; then
   nft delete table ip "${NFT_TABLE}" 2>/dev/null || true
   if command -v iptables >/dev/null 2>&1; then
     for ip in "${IOS_IPS[@]}"; do
-      while iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
-        iptables -D FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
+      for chain in DOCKER-USER FORWARD; do
+        while iptables -C "${chain}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null; do
+          iptables -D "${chain}" -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null || break
+        done
       done
     done
   fi
@@ -521,12 +549,21 @@ apply_udp_gro
   printf '}\n'
 } | nft -f -
 
-# 4. Docker sets FORWARD policy DROP; allow the hairpin through for each device.
-if command -v iptables >/dev/null 2>&1 && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
-  for ip in "${IOS_IPS[@]}"; do
-    iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
-      || iptables -I FORWARD 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
-  done
+# 4. Allow hairpin through Docker/iptables firewalls:
+#    Prefer DOCKER-USER when present (preserved across Docker reloads);
+#    otherwise insert into FORWARD when its default policy is DROP.
+if command -v iptables >/dev/null 2>&1; then
+  if iptables -S DOCKER-USER >/dev/null 2>&1; then
+    for ip in "${IOS_IPS[@]}"; do
+      iptables -C DOCKER-USER -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
+        || iptables -I DOCKER-USER 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
+    done
+  elif iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
+    for ip in "${IOS_IPS[@]}"; do
+      iptables -C FORWARD -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT 2>/dev/null \
+        || iptables -I FORWARD 1 -i "${TS_IFACE_RESOLVED}" -o "${TS_IFACE_RESOLVED}" -s "${ip}" -d "${ip}" -j ACCEPT
+    done
+  fi
 fi
 
 # 5. Advertise 10.7.0.1/32 only after local reflection rules are active.
