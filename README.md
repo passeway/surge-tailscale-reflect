@@ -168,7 +168,9 @@ IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve
 
 ## 实机效果
 
-关闭 LocalDevVPN、**重载一次 Surge**，在 Wi-Fi 下点击 SideStore **Refresh All**，再在反射主机执行 `sudo nft list table ip surge_reflect` 查看计数（仅统计每条连接首包，去程与回程包数对称增长即成功）。
+关闭 LocalDevVPN、**重载一次 Surge**，在 Wi-Fi 下点击 SideStore / BariStore 刷新，再在反射主机执行 `sudo nft list table ip surge_reflect` 查看计数（仅统计每条连接首包，去程与回程包数对称增长即成功）。
+
+### SideStore & Surge 请求监控
 
 <div align="center">
 <table>
@@ -189,8 +191,29 @@ IP-CIDR,10.7.0.1/32,MyTailscale,no-resolve
 </table>
 </div>
 
+### BariStore 刷新全流程
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center">
+      <img src="assets/baristore-checking.jpg" alt="BariStore 正在检查证书与 App ID" width="220" /><br />
+      <sub><b>1. 检查证书与 App ID</b><br />经 10.7.0.1 外部反射建连（0:03）</sub>
+    </td>
+    <td align="center">
+      <img src="assets/baristore-installing.jpg" alt="BariStore 正在安装新描述文件" width="220" /><br />
+      <sub><b>2. 安装新描述文件</b><br />重签写入进行中（0:07）</sub>
+    </td>
+    <td align="center">
+      <img src="assets/baristore-refreshed.jpg" alt="BariStore 刷新完成" width="220" /><br />
+      <sub><b>3. 刷新完成</b><br />全程保持 Surge，有效期 7 天</sub>
+    </td>
+  </tr>
+</table>
+</div>
+
 <details>
-<summary><strong>展开更多实机截图（Health Check 体检 & 刷新中）</strong></summary>
+<summary><strong>展开更多 SideStore 截图（Health Check 体检 & 刷新中）</strong></summary>
 <br />
 <div align="center">
 <table>
