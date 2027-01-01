@@ -36,17 +36,34 @@ if [[ "$1" == "ip" && "$2" == "-4" ]]; then
   fi
   echo "100.64.0.10"
 elif [[ "$1" == "debug" && "$2" == "prefs" ]]; then
-  if [[ -n "${MOCK_TS_PREFS_JSON:-}" ]]; then
+  if [[ "${MOCK_TS_OFFLINE:-0}" == "1" ]]; then
+    exit 1
+  fi
+  if [[ -n "${MOCK_TS_PREFS_FILE:-}" && -f "${MOCK_TS_PREFS_FILE}" ]]; then
+    cat "${MOCK_TS_PREFS_FILE}"
+  elif [[ -n "${MOCK_TS_PREFS_JSON:-}" ]]; then
     printf '%s\n' "${MOCK_TS_PREFS_JSON}"
   else
     exit 1
   fi
 elif [[ "$1" == "status" ]]; then
+  if [[ "${MOCK_TS_OFFLINE:-0}" == "1" ]]; then
+    exit 1
+  fi
   printf '%s\n' "${MOCK_TS_JSON}"
 elif [[ "$1" == "set" ]]; then
   if [[ "${MOCK_TS_SET_FAIL:-0}" == "1" ]]; then
     echo "mock tailscale set failure" >&2
     exit 1
+  fi
+  if [[ -n "${MOCK_TS_PREFS_FILE:-}" && "${2:-}" == --advertise-routes=* ]]; then
+    routes_val="${2#--advertise-routes=}"
+    python3 -c '
+import json, sys
+raw = sys.argv[1]
+items = [x for x in raw.split(",") if x]
+print(json.dumps({"AdvertiseRoutes": items}))
+' "${routes_val}" > "${MOCK_TS_PREFS_FILE}"
   fi
 fi
 EOF
@@ -167,6 +184,10 @@ if [[ "$1" == "is-active" ]]; then
 elif [[ "$1" == "stop" ]]; then
   rm -f "${MOCK_SVC_ACTIVE}"
 elif [[ "$1" == "restart" || "$1" == "start" ]]; then
+  if [[ -n "${MOCK_RESTART_FAIL_ONCE_FILE:-}" && -f "${MOCK_RESTART_FAIL_ONCE_FILE}" ]]; then
+    rm -f "${MOCK_RESTART_FAIL_ONCE_FILE}"
+    exit 1
+  fi
   if [[ "${MOCK_SYSTEMCTL_RESTART_FAIL:-0}" == "1" ]]; then
     exit 1
   fi
@@ -208,7 +229,7 @@ echo "PASS 1: bad/octal/loopback/injection IOS_IP and extra args rejected"
 # Test 2: Apply order MUST load nft + iptables BEFORE advertising route
 : > "${LOG_FILE}"
 : > "${MOCK_IPT_STORE}"
-unset MOCK_TS_PREFS_JSON || true
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
 export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null,"Addrs":["203.0.113.99:41641"]}}'
 IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=10.7.0.1/32$' "${LOG_FILE}"
@@ -233,20 +254,20 @@ IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
 grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.10.0.0/24,10.7.0.1/32$' "${LOG_FILE}"
 echo "PASS 3: pending & HA routes preserved, deduplicated, and Exit Node defaults filtered"
 
-# Test 4: Malformed/non-object debug prefs or empty status fallback MUST abort cleanly
+# Test 4: Malformed/empty/failed debug prefs MUST abort cleanly by default (never clobber pending/HA routes via PrimaryRoutes)
 : > "${LOG_FILE}"
-for bad_prefs in '{corrupted prefs json' '[]' '{"AdvertiseRoutes":"not-a-list"}'; do
+for bad_prefs in '{corrupted prefs json' '[]' '{"AdvertiseRoutes":"not-a-list"}' ''; do
   export MOCK_TS_PREFS_JSON="${bad_prefs}"
   export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"]}}'
   if IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
-    echo "FAIL: malformed debug prefs '${bad_prefs}' did not abort" >&2
+    echo "FAIL: bad/empty debug prefs '${bad_prefs}' did not abort" >&2
     exit 1
   fi
 done
 unset MOCK_TS_PREFS_JSON || true
-export MOCK_TS_JSON=''
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.1.0/24"]}}'
 if IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
-  echo "FAIL: empty tailscale status JSON did not abort" >&2
+  echo "FAIL: failed debug prefs fell back to PrimaryRoutes by default" >&2
   exit 1
 fi
 if grep -q '^tailscale set ' "${LOG_FILE}"; then
@@ -257,7 +278,15 @@ if grep -q '^nft -f -$' "${LOG_FILE}"; then
   echo "FAIL: mutated nft before validating existing routes" >&2
   exit 1
 fi
-echo "PASS 4: malformed/empty route JSON aborts cleanly without mutating state"
+# Explicit legacy fallback flag allows PrimaryRoutes only when opted in (and still fails closed on empty status)
+ALLOW_PRIMARY_ROUTES_FALLBACK="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null
+grep -q '^tailscale set --advertise-routes=192.168.1.0/24,10.7.0.1/32$' "${LOG_FILE}"
+export MOCK_TS_JSON=''
+if ALLOW_PRIMARY_ROUTES_FALLBACK="1" IOS_IP="100.64.1.2" "${SCRIPT}" >/dev/null 2>&1; then
+  echo "FAIL: empty status JSON did not abort under legacy fallback" >&2
+  exit 1
+fi
+echo "PASS 4: failed/empty/malformed debug prefs fail closed without clobbering pending/HA routes"
 
 # Test 5: Multi-device support (comma-separated, whitespace trimmed, deduplicated) + full remove
 : > "${LOG_FILE}"
@@ -367,11 +396,14 @@ fi
 
 # Uninstall removes all installed artifacts and documents ip_forward behavior
 rm -f "${STATE_FILE}"
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null,"Addrs":["203.0.113.99:41641"]}}'
 mkdir -p "$(dirname "${SYSCTL_DST}")"
 touch "${SYSCTL_DST}"
 : > "${LOG_FILE}"
 UNINST_OUT="$("${INSTALLER}" --uninstall 2>&1)"
 grep -q '^systemctl disable --now surge-reflect.service$' "${LOG_FILE}"
+grep -q 'Uninstalled surge-reflect.service and removed installed files.' <<< "${UNINST_OUT}"
 grep -q 'net.ipv4.ip_forward was intentionally left unchanged' <<< "${UNINST_OUT}"
 if grep -q 'WARNING: tailscaled was offline' <<< "${UNINST_OUT}"; then
   echo "FAIL: clean uninstall emitted unexpected offline warning" >&2
@@ -559,8 +591,9 @@ grep -qxF -- '-C FORWARD -i ts-alt0 -o ts-alt0 -s 100.64.1.9 -d 100.64.1.9 -m co
 grep -q '^PENDING_ROUTE_REMOVE=10.7.0.1/32$' "${STATE_FILE}"
 PENDING_STATUS="$("${SCRIPT}" status)"
 grep -q 'Pending Clean: route 10.7.0.1/32' <<< "${PENDING_STATUS}"
-UNINST_PENDING="$("${INSTALLER}" --uninstall 2>&1)"
-grep -q 'WARNING: tailscaled was offline during uninstall; 10.7.0.1/32 is still advertised' <<< "${UNINST_PENDING}"
+UNINST_PENDING="$(MOCK_TS_OFFLINE="1" "${INSTALLER}" --uninstall 2>&1)"
+grep -q 'WARNING: tailscaled was offline or route withdrawal failed during uninstall; 10.7.0.1/32 is still advertised' <<< "${UNINST_PENDING}"
+grep -q 'route cleanup is INCOMPLETE' <<< "${UNINST_PENDING}"
 [[ -f "${STATE_FILE}" ]]
 
 # Legacy upgrade cleanup: pre-v1.3.1 state file with uncommented IPT_RULE is cleaned on apply
@@ -652,5 +685,58 @@ grep -q '^nft delete table ip surge_reflect$' "${LOG_FILE}"
 [[ ! -f "${MOCK_NFT_DUMP}" ]]
 [[ ! -s "${MOCK_IPT_STORE}" ]]
 echo "PASS 19: self-IP rejected, IOS_IP-free remove works, and --uninstall cleans inactive orphans"
+
+# Test 20: Uninstall withdraws lingering route even when kernel rules are gone, and install.sh rolls back failed updates
+# 20a: Service inactive, nft/iptables already gone, but Tailscale prefs still advertise 10.7.0.1/32 + pending/HA route
+rm -f "${STATE_FILE}" "${MOCK_NFT_DUMP}" "${MOCK_SVC_ACTIVE}"
+: > "${MOCK_IPT_STORE}"
+: > "${LOG_FILE}"
+export MOCK_TS_PREFS_FILE="${TMPDIR}/prefs.state.json"
+printf '%s\n' '{"AdvertiseRoutes":["192.168.50.0/24","10.7.0.1/32"]}' > "${MOCK_TS_PREFS_FILE}"
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":["192.168.50.0/24"]}}'
+UNINST_ROUTE_OUT="$("${INSTALLER}" --uninstall 2>&1)"
+grep -q '^tailscale set --advertise-routes=192.168.50.0/24$' "${LOG_FILE}"
+grep -q 'Uninstalled surge-reflect.service and removed installed files.' <<< "${UNINST_ROUTE_OUT}"
+if grep -q '10.7.0.1/32' "${MOCK_TS_PREFS_FILE}"; then
+  echo "FAIL: lingering 10.7.0.1/32 route was not withdrawn during --uninstall" >&2
+  exit 1
+fi
+# 20b: When route withdrawal fails during --uninstall, report INCOMPLETE instead of claiming success
+printf '%s\n' '{"AdvertiseRoutes":["192.168.50.0/24","10.7.0.1/32"]}' > "${MOCK_TS_PREFS_FILE}"
+UNINST_FAIL_OUT="$(MOCK_TS_SET_FAIL="1" "${INSTALLER}" --uninstall 2>&1)"
+grep -q 'route cleanup is INCOMPLETE' <<< "${UNINST_FAIL_OUT}"
+rm -f "${MOCK_TS_PREFS_FILE}" "${STATE_FILE}"
+unset MOCK_TS_PREFS_FILE
+
+# 20c: install.sh rejects self-IP BEFORE stopping active service, and rolls back failed restart to previous unit & script
+export MOCK_TS_PREFS_JSON='{"AdvertiseRoutes":[]}'
+export MOCK_TS_JSON='{"Self":{"PrimaryRoutes":null}}'
+"${INSTALLER}" "100.64.1.2" >/dev/null
+grep -q '^Environment=IOS_IP=100.64.1.2$' "${SERVICE_DST}"
+echo '# sentinel-old-script' >> "${BIN_DST}"
+
+: > "${LOG_FILE}"
+if "${INSTALLER}" "100.64.0.10" >/dev/null 2>&1; then
+  echo "FAIL: install.sh accepted reflector host self-IP" >&2
+  exit 1
+fi
+if grep -q '^systemctl stop ' "${LOG_FILE}"; then
+  echo "FAIL: install.sh stopped active service before rejecting self-IP" >&2
+  exit 1
+fi
+
+export MOCK_RESTART_FAIL_ONCE_FILE="${TMPDIR}/fail_once"
+touch "${MOCK_RESTART_FAIL_ONCE_FILE}"
+ROLLBACK_INST_OUT="$("${INSTALLER}" "100.64.2.9" 2>&1 || true)"
+if touch "${MOCK_RESTART_FAIL_ONCE_FILE}" && "${INSTALLER}" "100.64.2.9" >/dev/null 2>&1; then
+  echo "FAIL: install.sh exited 0 after failed update restart" >&2
+  exit 1
+fi
+unset MOCK_RESTART_FAIL_ONCE_FILE
+grep -q 'ROLLBACK: restored previous script/unit and restarted surge-reflect.service.' <<< "${ROLLBACK_INST_OUT}"
+grep -q '^Environment=IOS_IP=100.64.1.2$' "${SERVICE_DST}"
+grep -q '^# sentinel-old-script$' "${BIN_DST}"
+[[ -f "${MOCK_SVC_ACTIVE}" ]]
+echo "PASS 20: --uninstall withdraws lingering routes (flags incomplete on failure) and failed updates restore previous service"
 
 echo "ALL TESTS PASSED"

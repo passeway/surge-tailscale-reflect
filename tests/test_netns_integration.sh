@@ -74,6 +74,9 @@ if [[ "$1" == "ip" && "$2" == "-4" ]]; then
   fi
   echo "100.64.0.10"
 elif [[ "$1" == "debug" && "$2" == "prefs" ]]; then
+  if [[ "${MOCK_TS_PREFS_FAIL:-0}" == "1" ]]; then
+    exit 1
+  fi
   if [[ -n "${MOCK_TS_PREFS_JSON:-}" ]]; then
     printf '%s\n' "${MOCK_TS_PREFS_JSON}"
   else
@@ -279,6 +282,14 @@ if run_script IOS_IP="100.64.0.10" >/dev/null 2>&1; then
   echo "FAIL: accepted reflector host's own IP 100.64.0.10" >&2
   exit 1
 fi
-echo "PASS NETNS 7: SIGKILL orphans & IOS_IP-free remove work, user rules intact, self-IP rejected"
+if run_script MOCK_TS_PREFS_FAIL=1 IOS_IP="100.64.1.2" >/dev/null 2>&1; then
+  echo "FAIL: apply proceeded when tailscale debug prefs failed" >&2
+  exit 1
+fi
+if run_ns nft list table ip surge_reflect >/dev/null 2>&1; then
+  echo "FAIL: nft table was created despite debug prefs failure" >&2
+  exit 1
+fi
+echo "PASS NETNS 7: SIGKILL orphans, IOS_IP-free remove, self-IP reject, and prefs fail-closed work"
 
 echo "ALL NETNS INTEGRATION TESTS PASSED"

@@ -26,6 +26,7 @@ LOCK_FILE="${LOCK_FILE:-/run/surge-reflect.lock}"
 STATE_FILE="${STATE_FILE:-/run/surge-reflect.state}"
 TAILSCALE_WAIT_SECS="${TAILSCALE_WAIT_SECS:-15}"
 ENABLE_UDP_GRO="${ENABLE_UDP_GRO:-1}"
+ALLOW_PRIMARY_ROUTES_FALLBACK="${ALLOW_PRIMARY_ROUTES_FALLBACK:-0}"
 
 # Validate a strict canonical IPv4 address (no octal / leading zeros).
 validate_ipv4() {
@@ -199,9 +200,10 @@ read_primary_routes() {
 
 # Read currently advertised subnet routes from local Tailscale prefs so
 # pending or HA routes are never dropped, while excluding exit-node default
-# routes (0.0.0.0/0, ::/0). If `debug prefs` returns non-empty output that
-# fails to parse, fail loudly instead of falling back to PrimaryRoutes
-# (which would clobber pending/HA routes).
+# routes (0.0.0.0/0, ::/0). Fails closed whenever `debug prefs` fails, returns
+# empty output, or has malformed JSON so transient IPC issues never overwrite
+# pending/HA routes with an incomplete PrimaryRoutes list. Set
+# ALLOW_PRIMARY_ROUTES_FALLBACK=1 only on legacy Tailscale lacking debug prefs.
 read_advertised_routes() {
   local exclude="${1:-}"
   local prefs_json=""
@@ -209,7 +211,12 @@ read_advertised_routes() {
     extract_routes_json "${prefs_json}" "AdvertiseRoutes" "top" "${exclude}" "1"
     return $?
   fi
-  read_primary_routes "${exclude}"
+  if [[ "${ALLOW_PRIMARY_ROUTES_FALLBACK}" == "1" ]]; then
+    read_primary_routes "${exclude}"
+    return $?
+  fi
+  echo "Failed to read local Tailscale prefs via 'tailscale debug prefs'; aborting to avoid clobbering pending/HA routes (set ALLOW_PRIMARY_ROUTES_FALLBACK=1 only for legacy Tailscale)." >&2
+  return 1
 }
 
 join_routes() {
