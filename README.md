@@ -51,6 +51,42 @@
 
 ## 快速开始
 
+<details>
+<summary><strong>还没安装 Tailscale？点击展开：Linux 反射主机 & Surge 端接入教程</strong></summary>
+
+#### A. 在 Linux 反射主机安装并登录 Tailscale
+
+1. **安装 `nftables` 与 Tailscale**：
+   ```bash
+   # Debian / Ubuntu（Arch 请用 pacman -S nftables tailscale）
+   sudo apt-get update && sudo apt-get install -y curl nftables
+
+   # 使用 Tailscale 官方安装脚本
+   curl -fsSL https://tailscale.com/install.sh | sh
+   ```
+2. **启动服务并登录同一 Tailnet**：
+   ```bash
+   sudo systemctl enable --now tailscaled
+
+   # 启动并获取登录链接（若不希望 Tailscale 接管本机 DNS，可追加 --accept-dns=false）
+   sudo tailscale up
+   ```
+   复制终端输出的 `https://login.tailscale.com/...` 链接在浏览器中打开并确认登录。
+3. **验证入网并关闭密钥过期**：
+   ```bash
+   tailscale ip -4
+   tailscale status
+   ```
+   建议在 Tailscale Admin Console → **Machines** → 反射主机右侧菜单中点击 **Disable key expiry**，避免 180 天后反射主机自动离线。
+
+#### B. 在 iOS Surge 中新增内置 Tailscale 节点（如尚未配置）
+
+1. 前往 Tailscale Admin Console → **Settings → Keys → Generate auth key** 生成一个 Auth Key。
+2. 在 Surge → **策略** → 新增代理，类型选择 **Tailscale**，填入刚生成的 `auth-key` 并保存（或按下方主配置片段填写 `[Proxy]` 与 `[Tailscale <section-name>]`）。
+3. 重载 Surge 待节点上线后，在 Tailscale Admin Console 或反射主机执行 `tailscale status`，记下 **Surge 这个节点分配到的 IPv4（`100.x.x.x`）**——这就是下一步传给 `install.sh` 的 `IOS_IP`。同样建议在后台为该节点开启 **Disable key expiry**。
+
+</details>
+
 ### 1. 在反射主机安装服务
 
 ```bash
